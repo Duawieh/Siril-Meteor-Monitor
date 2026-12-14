@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.workbuddy/
+*.npy
+
+# native build artefacts
+native/build.log
+native/*.obj
+native/tmpxft_*
