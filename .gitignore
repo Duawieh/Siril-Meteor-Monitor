@@ -1,10 +1,24 @@
+# python
 __pycache__/
-*.pyc
-*.pyo
-.workbuddy/
-*.npy
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
 
-# native build artefacts
-native/build.log
-native/*.obj
-native/tmpxft_*
+# test / scratch output
+*.npy
+results.csv
+*.log
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# local agent scratch
+.workbuddy/
+*.miora
+
+# local verification tools (kept in the working tree, not shipped)
+tools/

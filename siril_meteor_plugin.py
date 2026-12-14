@@ -1,140 +1,258 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
-siril_meteor_plugin.py — meteor / satellite trail scanner as a Siril script.
+siril_meteor_plugin.py — meteor / satellite trail scanner.
 
-Runs inside Siril (Scripts menu) and works on whatever Siril already has open:
-a loaded sequence, or a single image. No re-picking of folders.
+Runs only as a Siril plugin, from the Scripts menu (via MeteorMonitor.py): it works on
+whatever Siril has open and draws results on Siril's overlay. Without Siril there is no
+target and no overlay, so the window is useless on its own.
 
 Design notes
 ------------
-* Siril's own dialogs (e.g. the GraXpert one) are C/GTK widgets inside Siril's
-  window; a Python script can never do that. This is a separate top-level
-  window that borrows Siril's theme, which is the closest thing available.
-* Reading frames by filename (get_seq_frame_filename) is much faster than
-  pulling pixel data over the sirilpy socket, and it sees the ORIGINAL file
-  rather than the possibly-stretched/processed buffer. Filename mode is used
-  whenever the sequence maps 1:1 to files; otherwise it falls back to
-  get_seq_frame_pixeldata().
-* All scanning happens in worker threads; Tk is only touched from the main
-  thread via root.after(). Closing the window while scanning is safe.
-* Read-only: nothing is written back to Siril, so no image_lock() and no undo
-  pollution.
-* Two scopes. "仅单帧" runs the detector on every frame on its own; a few false
-  candidates on a single frame are the user's to untick. "应用到序列" adds
-  meteor_scan.filter_sequence(): a candidate that reads again at the same spot
-  in the adjacent frame is a fixed feature (roof edge, laser, glow) and one that
-  continues along its ray in the adjacent frame is a satellite or a plane. Only
-  t-1 and t+1 are consulted, never anything further, so two meteors at the same
-  place in different nights both survive. Removed rows stay in the table, greyed
-  out and unchecked, so a wrongly removed one is a click away.
+* A Python script cannot draw inside Siril's window, so this is a separate top-level
+  window imitating its layout and palette (sirilui.py).
+* Nothing expensive happens before the window is on screen: cv2 / meteor_scan load on
+  the first scan, and the per-frame file list is fetched only when a scan starts (one
+  IPC round-trip per frame; 600 at launch is a second of nothing happening).
+* Reading frames by filename is faster than pulling pixels over the socket and sees
+  the original file rather than a processed buffer. Falls back to
+  get_seq_frame_pixeldata() for FITSEQ / SER.
+* Scanning runs in worker threads; Tk is only touched from the main thread via
+  root.after(). Read-only: nothing is written back to Siril.
+* Two scopes. 仅单帧 detects frame by frame. 应用到序列 adds
+  meteor_scan.filter_sequence() in two passes: Pass 1 marks static features (roofs,
+  wires, glow - optionally searched over a translation range so an equatorial
+  mount's ground drift is still caught) and masks them out, Pass 2 checks ray
+  continuations (satellites / planes) so a meteor pointing at static landscape is
+  not misclassified. Removed rows stay in the table, greyed out, one click to keep.
 * Every row has a keep mark. Export writes the checked rows to CSV and JSON.
 
-Launched through MeteorMonitor.py in %APPDATA%\\siril\\scripts\\, which runs this
-file from the git checkout. meteor_scan.py must sit next to it.
+Launched through MeteorMonitor.py, which runs this file from the git checkout.
+meteor_scan.py must sit next to it.
 """
 
 from __future__ import annotations
 
+import csv
+import dataclasses
+import json
 import os
 import queue
+import struct
 import sys
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-import csv
-import dataclasses
-import json
 
 import numpy as np
 
 try:
     import sirilpy as s
-    from sirilpy import tksiril
     HAVE_SIRIL = True
-except ImportError:                      # standalone / testing
+except ImportError:                      # no sirilpy, e.g. a plain python interpreter
     s = None
-    tksiril = None
     HAVE_SIRIL = False
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-import meteor_scan as M                 # noqa: E402
 
 try:
     import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox
+    from tkinter import ttk, messagebox
+    import sirilui as UI
     HAVE_TK = True
 except ImportError:                     # some minimal python builds ship without Tk
     tk = None
     ttk = None
-    filedialog = None
     messagebox = None
+    UI = None
     HAVE_TK = False
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MAX_WORKERS = 3
-# Candidates removed by the sequence filter are kept in the table, unchecked and
-# greyed, so a wrongly removed meteor is one click away. This colour is used for
-# both the tag text and the row.
-SEQ_REMOVED_FG = "#888888"
+
+# Background (DBE) interpolation choices shown in the UI -> meteor_scan.Params.interp
+INTERP_CHOICES = (
+    ("双三次 (cubic)", "cubic"),
+    ("双线性 (linear)", "linear"),
+    ("3×3中值+双三次 (median3)", "median3"),
+)
+INTERP_LABELS = tuple(lbl for lbl, _ in INTERP_CHOICES)
+INTERP_MAP = dict(INTERP_CHOICES)
+
+_CORE = None
+
+
+def core():
+    """meteor_scan pulls in cv2 (~0.3 s). Do not pay for it before a scan."""
+    global _CORE
+    if _CORE is None:
+        import meteor_scan
+        _CORE = meteor_scan
+    return _CORE
 
 
 # ------------------------------------------------------------------------ targets
 
-# Everything meteor_scan.load_any() can read: FITS first, then whatever OpenCV
-# decodes. Same list as the "选目录" picker, so a folder of exported TIFFs is a
-# valid target exactly like a folder of FITS.
-IMAGE_EXTS = (".fit", ".fits", ".fts", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp")
-
-
 class Target:
-    """What we are about to scan: a sequence, a single image, or a folder."""
+    """What is open in Siril: a sequence or a single image.
 
-    def __init__(self, kind, label, paths, frames=None, siril_index=None):
-        self.kind = kind                # 'sequence' | 'image' | 'folder'
+    Only resolved when a scan actually starts. For a sequence the file list is
+    deferred as well: resolving 600 names costs 600 IPC calls, so it happens in
+    the scan worker, not while the window opens.
+    """
+
+    def __init__(self, kind, label, paths, frames=None):
+        self.kind = kind                # 'sequence' | 'image'
         self.label = label
-        self.paths = paths              # list[str] or None if IPC fallback
-        self.frames = frames            # list[int] sequence indices, parallel to paths
-        self.siril_index = siril_index  # index of the loaded image inside the seq
+        self.paths = paths              # list[str] or None until resolved / pixel mode
+        self.frames = frames if frames is not None else (list(range(len(paths or []))))
+        # 'pixel' is only set once resolution actually failed: a sequence starts
+        # out unknown, not in fallback mode.
+        self.pixel = False
 
     def __len__(self):
-        return len(self.paths) if self.paths else 0
+        return len(self.paths) if self.paths is not None else len(self.frames)
+
+    def ensure_paths(self, siril, on_progress=None, cancel=None):
+        """Resolve the sequence's per-frame filenames. False -> pixel mode."""
+        if self.paths is not None:
+            return True
+        if self.pixel or siril is None or self.kind != "sequence":
+            return False
+        paths = []
+        n = len(self.frames)
+        for k, i in enumerate(self.frames):
+            if cancel is not None and cancel.is_set():
+                return False
+            try:
+                fn = siril.get_seq_frame_filename(i)
+            except Exception:           # noqa: BLE001 - FITSEQ/SER have none at all
+                self.pixel = True
+                return False
+            paths.append(fn)
+            if on_progress is not None and (k % 20 == 0 or k == n - 1):
+                on_progress(k + 1, n)
+        if all(paths) and len({os.path.basename(p) for p in paths}) == len(paths):
+            self.paths = paths
+            self.frames = list(range(len(paths)))
+            return True
+        # FITSEQ / SER: no per-frame files -> pixel-data fallback
+        self.pixel = True
+        return False
+
+
+_SEQ_HEADER = "!4q3Q4qdQqQq"          # layout of GET_SEQ, see sirilpy.get_seq()
+
+
+def _seq_state(siril):
+    """(frame count, current frame index) in ONE request, or None.
+
+    sirilpy.get_seq() fetches imgdata, regdata and stats for every frame - three
+    round-trips each, minutes on 600 frames. Those fields float AFTER the header we
+    need in the same response, so one private request is enough.
+    """
+    try:
+        from sirilpy.enums import _Command
+        resp = siril._request_data(_Command.GET_SEQ)
+        size = struct.calcsize(_SEQ_HEADER)
+        v = struct.unpack(_SEQ_HEADER, resp[:size])
+    except Exception:                   # noqa: BLE001 - older / changed sirilpy
+        return None
+    n, beg, cur = int(v[0]), int(v[9]), int(v[15])
+    if n <= 0:
+        return None
+    if beg <= cur < beg + n:            # current is a file number
+        idx = cur - beg
+    elif 0 <= cur < n:                  # already an index
+        idx = cur
+    else:
+        idx = 0
+    return n, idx
+
+
+def sequence_open(siril):
+    """Cheap flag check; no pixels, no frame list."""
+    if siril is None:
+        return False
+    try:
+        return bool(siril.is_sequence_loaded())
+    except Exception:                   # noqa: BLE001
+        if _seq_state(siril) is not None:
+            return True
+        try:
+            seq = siril.get_seq()
+            return bool(seq is not None and getattr(seq, "number", 0) > 0)
+        except Exception:
+            return False
+
+
+def peek_target(siril):
+    """(is_sequence, image filename) for what Siril has open right now.
+
+    The label is deliberately not "sequence X, N frames": before the user opts
+    into the sequence mode we only show the frame that is on screen.
+    """
+    if siril is None:
+        return False, None
+    is_seq = sequence_open(siril)
+    fn = None
+    try:
+        fn = siril.get_image_filename()
+    except Exception:                   # noqa: BLE001 - sequence mode has no single image
+        fn = None
+    if fn is None and is_seq:
+        st = _seq_state(siril)
+        if st is None:                  # fall back to the documented (slow) call
+            try:
+                seq = siril.get_seq()
+                n = int(getattr(seq, "number", 0) or 0)
+                cur = int(getattr(seq, "current", 0) or 0)
+                beg = int(getattr(seq, "beg", 0) or 0)
+                if beg <= cur < beg + n:
+                    idx = cur - beg
+                elif 0 <= cur < n:
+                    idx = cur
+                else:
+                    idx = 0
+            except Exception:           # noqa: BLE001
+                n, idx = 0, 0
+        else:
+            n, idx = st
+        if 0 <= idx < n:
+            try:
+                fn = siril.get_seq_frame_filename(idx)
+            except Exception:           # noqa: BLE001
+                fn = None
+    return is_seq, fn
 
 
 def resolve_target(siril) -> Target | None:
-    """Ask Siril what is open. Sequence wins over a single image."""
-    seq = None
-    try:
-        seq = siril.get_seq()
-    except Exception:                   # noqa: BLE001 - older sirilpy
-        seq = None
+    """Ask Siril what is open. Sequence wins over a single image.
 
-    if seq is not None and getattr(seq, "number", 0) > 0:
-        n = seq.number
-        paths, frames = [], []
-        for i in range(n):
-            fn = None
+    Only the header is read here; per-frame filenames come later, in the scan
+    worker (Target.ensure_paths).
+    """
+    if siril is None:
+        return None
+    if sequence_open(siril):
+        st = _seq_state(siril)
+        if st is not None:
+            n = st[0]
+        else:
             try:
-                fn = siril.get_seq_frame_filename(i)
+                n = int(siril.get_seq().number)
             except Exception:           # noqa: BLE001
-                fn = None
-            paths.append(fn)
-            frames.append(i)
-        if all(paths) and len({os.path.basename(p) for p in paths}) == len(paths):
-            name = getattr(seq, "seqname", None) or "sequence"
-            return Target("sequence", f"sequence «{name}» · {n} frames", paths, frames, 0)
-        # FITSEQ / SER: no per-frame files -> pixel-data fallback
-        return Target("sequence", f"sequence · {n} frames (pixel mode)", None, frames, 0)
-
-    fn = None
+                n = 0
+        if n > 0:
+            return Target("sequence", f"序列 · {n} 帧", None, list(range(n)))
     try:
         fn = siril.get_image_filename()
     except Exception:                   # noqa: BLE001
         fn = None
     if fn:
-        return Target("image", os.path.basename(fn), [fn], [0], 0)
+        return Target("image", os.path.basename(fn), [fn], [0])
     return None
 
 
@@ -144,6 +262,7 @@ def scan_one(job):
     """Worker: one file -> (index, result dict). Never raises: one unreadable frame
     must not abort a 600-frame scan."""
     i, path, min_len_px, params = job
+    M = core()
     try:
         prep = M.prepare_frame(path, params)
         r = M.scan_frame(path, min_len_px, params, prep=prep)
@@ -156,10 +275,11 @@ def scan_one(job):
 def scan_frame_array(job):
     """Fallback worker: pixel data handed over by Siril (FITSEQ / SER)."""
     i, arr, min_len_px, params = job
+    M = core()
     prep = M.prepare_array(arr, params)
     nr, sig = prep["nr"], prep["sigma"]
     min_len = max(int(round(min_len_px / params.binning)), 8)
-    cands = M.detect_lines(nr, min_len, params)
+    cands = M.detect_lines(nr, min_len, params, b=prep.get("b"))
     for c in cands:
         c["length_px"] = c["length"] * params.binning
         for k in ("x1", "y1", "x2", "y2"):
@@ -169,50 +289,28 @@ def scan_frame_array(job):
 
 # ----------------------------------------------------------------------------- UI
 
-def _fallback_dark(root):
-    """Minimal dark palette, so a plain tk.Tk() does not glare next to a dark Siril."""
-    try:
-        st = ttk.Style(root)
-        st.theme_use("clam")
-        bg, fg, field, head = "#1d1f24", "#dcdcdc", "#14161a", "#2b2f37"
-        for name, kw in (("TFrame", dict(background=bg)),
-                         ("TLabel", dict(background=bg, foreground=fg)),
-                         ("TCheckbutton", dict(background=bg, foreground=fg)),
-                         ("TLabelframe", dict(background=bg)),
-                         ("TLabelframe.Label", dict(background=bg, foreground=fg)),
-                         ("TButton", dict(background=head, foreground=fg)),
-                         ("Treeview", dict(background=field, fieldbackground=field,
-                                           foreground=fg)),
-                         ("Treeview.Heading", dict(background=head, foreground=fg)),
-                         ("TScale", dict(background=bg)),
-                         ("TProgressbar", dict(background=bg))):
-            st.configure(name, **kw)
-        root.configure(background=bg)
-    except Exception:                   # noqa: BLE001 - purely cosmetic
-        pass
-
-
 class Plugin:
-    def __init__(self, root, themed=False):
+    def __init__(self, root):
         self.root = root
-        self.themed = themed
-        self.root.title(f"Meteor Scan - v{VERSION}")
+        self.root.title("Meteor Scan")
         self.root.resizable(True, True)
+        self.root.minsize(720, 540)
         self.siril = None
-        self.target: Target | None = None
+        # Siril launches the script with its working directory as the process
+        # cwd. Everything we write goes there and nowhere else.
+        self.workdir = os.getcwd()
         self.cancel = threading.Event()
         self.q: queue.Queue = queue.Queue()
         self.rows: list[tuple] = []       # (frame idx, cand, path, tree item id)
         self.keep: dict[str, bool] = {}   # tree item id -> checked
-        self._results: dict[int, dict] = {}
-        self._n_seq_removed = 0
         self.failed: list[str] = []
         self.warned: list[str] = []
         self.busy = False
+        self._scan_total = 0
 
         if HAVE_SIRIL:
-            # SirilInterface() itself raises when the script was not launched by
-            # Siril (MY_PIPE is unset), so the constructor has to be inside the try.
+            # SirilInterface() itself raises when launched outside Siril (MY_PIPE
+            # unset), so the constructor has to be inside the try.
             try:
                 self.siril = s.SirilInterface()
                 self.siril.connect()
@@ -224,362 +322,529 @@ class Plugin:
                 except Exception:       # noqa: BLE001
                     pass
 
-        style = tksiril.standard_style() if HAVE_SIRIL else None
         self.create_widgets()
-        if not themed:
-            _fallback_dark(self.root)
-        elif HAVE_SIRIL and self.siril is not None:
-            # match_theme_to_siril() calls themed_tk.configure(theme=...), so it only
-            # works on a ttkthemes.ThemedTk. Never let a cosmetic step kill the script.
-            try:
-                tksiril.match_theme_to_siril(self.root, self.siril)
-            except Exception:           # noqa: BLE001
-                _fallback_dark(self.root)
-        self.refresh_target()
+        self.root.after(120, self._poll)
 
     # -- layout ------------------------------------------------------------
 
     def create_widgets(self):
-        pad = dict(padx=8, pady=3)
-        frm = ttk.Frame(self.root, padding=10)
-        frm.grid(row=0, column=0, sticky="nsew")
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
-        frm.columnconfigure(0, weight=1)
-        frm.rowconfigure(4, weight=1)
+        bg, fg, dim = UI.BG, UI.FG, UI.DIM
+        fam = UI.FONT
+        # checkbox bitmaps for the table and icons for its toolbar
+        self._chk_on, self._chk_off = UI.checkbox_images(self.root)
+        self._ico = UI.toolbar_icons(self.root)
 
-        self.lbl_target = ttk.Label(frm, text="…", font=("", 9, "bold"))
-        self.lbl_target.grid(row=0, column=0, sticky="w", **pad)
+        wrap = tk.Frame(self.root, bg=bg)
+        wrap.pack(fill="both", expand=True, padx=16, pady=(8, 10))
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(5, weight=1)      # the table takes the slack
 
-        bar = ttk.Frame(frm)
-        bar.grid(row=1, column=0, sticky="we", **pad)
-        self.btn_refresh = ttk.Button(bar, text="读取 Siril", command=self.refresh_target)
+        # -- title block, like GraXpert's centred header --------------------
+        head = tk.Frame(wrap, bg=bg)
+        head.grid(row=0, column=0, sticky="ew")
+        tk.Label(head, text="Meteor Scan", bg=bg, fg=fg,
+                 font=(fam, 15, "bold")).pack()
+        tk.Label(head, text=f"v{VERSION}", bg=bg, fg=dim,
+                 font=(fam, 8)).pack(pady=(1, 0))
+
+        tk.Frame(wrap, bg=UI.LINE, height=1).grid(row=1, column=0,
+                                                  sticky="ew", pady=(6, 0))
+
+        # -- target ---------------------------------------------------------
+        tr = tk.Frame(wrap, bg=bg)
+        tr.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        tr.columnconfigure(1, weight=1)
+        tk.Label(tr, text="目标", bg=bg, fg=dim).grid(row=0, column=0, sticky="w")
+        self.lbl_target = tk.Label(tr, text="自动", bg=bg, fg=dim, anchor="w",
+                                   font=(fam, 9, "bold"))
+        self.lbl_target.grid(row=0, column=1, sticky="w", padx=(12, 8))
+        btns = tk.Frame(tr, bg=bg)
+        btns.grid(row=0, column=2, sticky="e")
+        self.btn_refresh = ttk.Button(btns, text="刷新", style="Small.TButton",
+                                      command=self.refresh_target)
         self.btn_refresh.pack(side="left")
-        self.btn_dir = ttk.Button(bar, text="选目录…", command=self.pick_folder)
-        self.btn_dir.pack(side="left", padx=4)
-        self.btn_scan = ttk.Button(bar, text="开始扫描", command=self.start_scan)
-        self.btn_scan.pack(side="left", padx=4)
-        self.btn_stop = ttk.Button(bar, text="停止", command=self.stop_scan, state="disabled")
-        self.btn_stop.pack(side="left")
+        UI.Tooltip(self.btn_refresh,
+                   "读取 Siril 当前打开的图像。序列也只显示屏幕上这一帧，不展开整个序列")
 
-        # a Tk top-level cannot be owned by Siril's GTK window, so it does not follow
-        # Siril's stacking order. Keep it pinned above unless the user opts out.
-        self.var_top = tk.BooleanVar(value=True)
-        self.chk_top = ttk.Checkbutton(bar, text="置顶", variable=self.var_top,
-                                       command=self._toggle_top)
-        self.chk_top.pack(side="right")
-        self._toggle_top()
+        # -- parameters -----------------------------------------------------
+        card = ttk.LabelFrame(wrap, text="检测参数", style="Card.TLabelframe",
+                              padding=(14, 10, 14, 8))
+        card.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        card.columnconfigure(1, weight=1)
 
-        self._seq_hint_shown = False
-
-        pf = ttk.LabelFrame(frm, text="参数", padding=6)
-        pf.grid(row=2, column=0, sticky="we", **pad)
-        pf.columnconfigure(1, weight=1)
         self.vars = {}
-        specs = [("minlen", "最短长度 px", 80, 1200, 160, 10),
-                 ("snr", "亮度（积分 SNR）", 20, 200, 45, 1),
-                 ("sag", "最大弯曲 %", 0.5, 8.0, 3.0, 0.1)]
-        for r, (key, label, lo, hi, dflt, step) in enumerate(specs):
-            ttk.Label(pf, text=label, width=14).grid(row=r, column=0, sticky="w")
-            v = tk.DoubleVar(value=dflt)
-            self.vars[key] = v
-            sc = ttk.Scale(pf, from_=lo, to=hi, variable=v, orient="horizontal",
-                           command=lambda _=None, k=key: self._sync_label(k))
-            sc.grid(row=r, column=1, sticky="we", padx=6)
-            lbl = ttk.Label(pf, width=7, anchor="e")
-            lbl.grid(row=r, column=2, sticky="e")
-            setattr(self, f"lbl_{key}", lbl)
-            self._sync_label(key)
-        ttk.Label(pf, text="连续性固定为 0.90（真轨迹恒为 1.00，星点链 0.3–0.6，不需要调）。",
-                  foreground="#888", wraplength=660, justify="left").grid(
-            row=len(specs), column=0, columnspan=3, sticky="w", pady=(4, 0))
-        ttk.Label(pf, text="弯曲度在针孔投影下应为 0，实测值来自镜头畸变。",
-                  foreground="#888", wraplength=660, justify="left").grid(
-            row=len(specs) + 1, column=0, columnspan=3, sticky="w", pady=(0, 0))
+        self._param_row(card, 0, "minlen", "最短长度 px", 32, 2048, 192, 4, "{:.0f}")
+        self._param_row(card, 1, "snr", "亮度（积分 SNR）", 20, 200, 45, 1, "{:.0f}")
+        self._param_row(card, 2, "sag", "最大弯曲 %", 0.5, 8.0, 3.0, 0.1, "{:.1f}")
+        self._param_row(card, 3, "shift", "地景平移 px", 0, 200, 0, 2, "{:.0f}")
+        _shift_tip = (
+            "序列过滤的 Pass 1（静止剔除）在相邻帧搜索地景的 2-D 平移范围（±，原图像素）。\n"
+            "赤道仪跟踪时星点不动、地景以恒星速率漂移，默认 0 只查同一像素，地景会漏判；\n"
+            "固定三脚架地景不动，保持 0。\n\n"
+            "如何估算（按角分辨率换算）：\n"
+            "  每帧漂移 px = 曝光秒数 × 15.04 ″/s ÷ 像元角分辨率（″/px）\n"
+            "  像元角分辨率 = 206.265 × 像元尺寸(µm) ÷ 焦距(mm)\n"
+            "例：30 s 曝光、像元 3.76 µm、焦距 200 mm → 206.265×3.76/200 = 3.88 ″/px，\n"
+            "  每帧漂移 = 30 × 15.04 / 3.88 ≈ 116 px → 平移阈值设 130（留 10-15% 余量）。\n\n"
+            "何时调大：长焦（> 100 mm）、长曝光（> 10 s）、像元小、赤道仪跟踪精度差/有周期性误差。\n"
+            "何时调小：短焦广角（< 50 mm，每帧漂移仅几 px）、短曝光（< 5 s）、\n"
+            "  固定三脚架（设 0）、纯星空无地景（设 0，避免无谓搜索拖慢 Pass 1）。\n"
+            "注意：地景沿轨道方向（线段自身方向）的移动不可观测，只提取垂直分量用于邻帧遮蔽。")
+        UI.Tooltip(self.vars["shift"].slider, _shift_tip)
+        UI.Tooltip(self.vars["shift"].spin, _shift_tip)
 
-        ttk.Label(pf, text="灵敏度", width=14).grid(row=len(specs) + 2, column=0,
-                                                    sticky="w", pady=(6, 0))
-        self.var_sens = tk.StringVar(value="标准")
-        ttk.Combobox(pf, textvariable=self.var_sens, state="readonly", width=14,
-                     values=("标准", "暗弱优先")).grid(row=len(specs) + 2, column=1,
-                                                       sticky="w", pady=(6, 0))
-        ttk.Label(pf, text="暗弱优先会整体降低门槛：2σ 的轨迹过不了 3σ 掩膜，"
-                           "后面怎么放宽都没用。9 张流星图层实测：标准 7 条，暗弱 11 条；"
-                           "600 张深空原图上标准 0 候选、暗弱 1 条（真卫星轨迹）。"
-                           "只对线性原始帧用；8 位成品图上会多出噪声候选。",
-                  foreground="#888", wraplength=660, justify="left").grid(
-            row=len(specs) + 3, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        tk.Label(card, text="检测算法", bg=bg, fg=fg).grid(row=4, column=0, sticky="w",
+                                                           pady=(8, 0))
+        row4 = tk.Frame(card, bg=bg)
+        row4.grid(row=4, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 0))
+        self.var_sens = tk.StringVar(value="Hough")
+        self.cmb_sens = ttk.Combobox(row4, textvariable=self.var_sens, state="readonly",
+                                     width=12, values=("Hough", "Radon"))
+        self.cmb_sens.pack(side="left")
+        UI.Tooltip(self.cmb_sens,
+                   "Hough：默认，渐进概率霍夫变换（3σ 播种，低误报，适合含地景或亮星画面）\n"
+                   "Radon：暗弱轨迹模式（规划接入 Nir 2018 快速 Radon 变换，当前版本暂用 2σ 低阈值 Hough 过渡）")
 
-        ttk.Label(pf, text="应用范围", width=14).grid(row=len(specs) + 4, column=0,
-                                                    sticky="w", pady=(6, 0))
-        self.var_mode = tk.StringVar(value="仅单帧")
-        self.cmb_mode = ttk.Combobox(pf, textvariable=self.var_mode, state="readonly", width=14,
-                                     values=("仅单帧", "应用到序列"))
-        self.cmb_mode.grid(row=len(specs) + 4, column=1, sticky="w", pady=(6, 0))
-        self.cmb_mode.bind("<<ComboboxSelected>>", self._on_mode_change)
-        self.lbl_mode_hint = ttk.Label(
-            pf, text="仅单帧：每张图独立检测，适合精选图层或人工挑出的合集；少量误报可手工取消勾选。"
-                     "应用到序列：剔除相邻帧同位置重复的静止信号（地景、激光、辉光）和沿射线延续的"
-                     "信号（卫星、飞机、飞鸟）。只看相邻两帧，不会误删同一位置只出现一次的流星。",
-            foreground="#888", wraplength=660, justify="left")
-        self.lbl_mode_hint.grid(row=len(specs) + 5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        tk.Label(row4, text="背景插值", bg=bg, fg=fg).pack(side="left", padx=(24, 8))
+        self.var_interp = tk.StringVar(value=INTERP_LABELS[0])
+        self.cmb_interp = ttk.Combobox(row4, textvariable=self.var_interp, state="readonly",
+                                       width=22, values=INTERP_LABELS)
+        self.cmb_interp.pack(side="left")
+        UI.Tooltip(self.cmb_interp,
+                   "背景建模（块网格 DBE）的上采样插值方法：\n"
+                   "双三次 (cubic)：默认，背景平滑，适合常规星空渐变\n"
+                   "双线性 (linear)：无双三次过冲振铃，速度略快\n"
+                   "3×3中值+双三次 (median3)：先对 64×64 块网格做 3×3 中值滤波再插值"
+                   "（SExtractor BACK_FILTERSIZE=3 策略），可大幅压制亮星/火流星/大面积亮斑引起的负晕")
 
-        self.pb = ttk.Progressbar(frm, mode="determinate")
-        self.pb.grid(row=3, column=0, sticky="we", **pad)
-        self.lbl_status = ttk.Label(frm, text="就绪", foreground="#888")
-        self.lbl_status.grid(row=3, column=0, sticky="e", padx=12)
+        # Siril's own dialogs put 应用到序列 as a plain checkbox, not a menu.
+        tk.Label(card, text="序列过滤", bg=bg, fg=fg).grid(row=5, column=0, sticky="w",
+                                                           pady=(8, 0))
+        row5 = tk.Frame(card, bg=bg)
+        row5.grid(row=5, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 0))
+        self.var_mode = tk.BooleanVar(value=False)
+        self.chk_mode = UI.CheckBox(row5, "应用到序列", variable=self.var_mode,
+                                    command=self._on_mode_change)
+        self.chk_mode.pack(side="left")
+        _seq_tip = ("相邻帧两阶段时序过滤：先剔除静止地景/固定亮线（含赤道仪跟踪引起的地景平移，"
+                    "见「地景平移 px」），再剔除沿拟合弧线连续移动的卫星或飞机。")
+        UI.Tooltip(self.chk_mode.lbl, _seq_tip)
+        UI.Tooltip(self.chk_mode.box, _seq_tip)
 
-        cols = ("keep", "frame", "file", "len", "ang", "med", "cont", "w", "seq")
-        self.tree = ttk.Treeview(frm, columns=cols, show="headings", height=12)
-        for c, t, w in (("keep", "保留", 44), ("frame", "帧", 50), ("file", "文件", 300),
-                        ("len", "长度 px", 80), ("ang", "角度", 60), ("med", "中位 σ", 70),
-                        ("cont", "连续性", 70), ("w", "宽度 px", 70), ("seq", "序列判定", 90)):
-            self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, minwidth=w, stretch=(c == "file"),
-                             anchor="center" if c in ("keep", "seq") else ("w" if c == "file" else "e"))
-        self.tree.grid(row=4, column=0, sticky="nsew", **pad)
-        self.tree.bind("<Double-1>", lambda e: self.open_selected())
-        # single click on the first column toggles the keep mark
+        # -- selection toolbar, Siril frame-list style ----------------------
+        tbar = tk.Frame(wrap, bg=bg)
+        tbar.grid(row=4, column=0, sticky="ew", pady=(8, 6))
+
+        self.btn_sel_none = ttk.Button(tbar, image=self._ico["none"],
+                                       style="Icon.TButton",
+                                       command=lambda: self._set_all_keep(False))
+        self.btn_sel_none.pack(side="left")
+        UI.Tooltip(self.btn_sel_none, "取消勾选表格里的全部候选（会清除已有勾选）")
+
+        self.btn_sel_all = ttk.Button(tbar, image=self._ico["all"],
+                                      style="Icon.TButton",
+                                      command=lambda: self._set_all_keep(True))
+        self.btn_sel_all.pack(side="left", padx=(4, 0))
+        UI.Tooltip(self.btn_sel_all, "勾选表格里的全部候选（会覆盖已有勾选）")
+
+        self.btn_sel_toggle = ttk.Button(tbar, image=self._ico["toggle"],
+                                         style="Icon.TButton",
+                                         command=self._toggle_selected)
+        self.btn_sel_toggle.pack(side="left", padx=(4, 0))
+        UI.Tooltip(self.btn_sel_toggle, "把选中的行在「勾选 / 不勾选」之间切换")
+
+        self.var_show_removed = tk.BooleanVar(value=True)
+        self.chk_show_removed = UI.CheckBox(tbar, "显示剔除项",
+                                            variable=self.var_show_removed,
+                                            command=self._apply_filter)
+        self.chk_show_removed.pack(side="left", padx=(16, 0))
+        UI.Tooltip(self.chk_show_removed.lbl,
+                   "显示被序列过滤剔除的候选：灰色行，默认不勾选，随时可以勾回")
+
+        self.btn_export = ttk.Button(tbar, text="导出勾选项…", style="Small.TButton",
+                                     command=self.export_selected)
+        self.btn_export.pack(side="right")
+        UI.Tooltip(self.btn_export, "把勾选的候选写成 CSV + JSON，直接存到 Siril 工作目录")
+
+        self.lbl_count = tk.Label(tbar, text="", bg=bg, fg=dim, font=(fam, 8))
+        self.lbl_count.pack(side="right", padx=(0, 14))
+
+        # the old "only the pass-row" action stays, but as a utility on the right
+        self.btn_sel_pass = ttk.Button(tbar, text="仅选通过项", style="Small.TButton",
+                                       command=lambda: self._set_all_keep(None))
+        self.btn_sel_pass.pack(side="right", padx=(0, 14))
+        UI.Tooltip(self.btn_sel_pass, "只勾选通过序列过滤的候选，被剔除的行不勾选")
+
+        # -- result table ---------------------------------------------------
+        box = tk.Frame(wrap, bg=UI.LINE)        # 1 px frame around the table
+        box.grid(row=5, column=0, sticky="nsew")
+        inner = tk.Frame(box, bg=UI.SUNKEN)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        inner.columnconfigure(0, weight=1)
+        inner.rowconfigure(0, weight=1)
+
+        cols = ("frame", "file", "len", "ang", "med", "cont", "w", "seq")
+        self.tree = ttk.Treeview(inner, columns=cols, show="tree headings", height=7)
+        self.tree.heading("#0", text="保留", anchor="center")
+        self.tree.column("#0", width=52, minwidth=44, stretch=False, anchor="center")
+        # The sum of the requested column widths is the window's requested width.
+        # 754 px here pushed the plugin to 805 px against its 720 px minimum, so
+        # "file" - the only stretch column - asks for 120 px and grows into
+        # whatever the window has to spare once it is open.
+        for c, t, w, anchor in (("frame", "帧", 50, "center"),
+                                ("file", "文件", 120, "w"),
+                                ("len", "长度 px", 76, "e"),
+                                ("ang", "角度", 54, "e"),
+                                ("med", "中位 σ", 64, "e"),
+                                ("cont", "连续性", 66, "e"),
+                                ("w", "宽度 px", 66, "e"),
+                                ("seq", "序列判定", 84, "center")):
+            self.tree.heading(c, text=t, anchor=anchor)
+            self.tree.column(c, width=w, minwidth=40, stretch=(c == "file"),
+                             anchor=anchor)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+
+        self.vsb = ttk.Scrollbar(inner, orient="vertical", command=self.tree.yview)
+        self.vsb.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=self.vsb.set)
+
+        self.tree.tag_configure("seq", foreground=UI.REMOVED)
+        self.tree.bind("<Double-1>", lambda _e: self.open_selected())
+        # single click on the check column toggles the keep mark
         self.tree.bind("<Button-1>", self._on_tree_click)
 
-        bar2 = ttk.Frame(frm)
-        bar2.grid(row=5, column=0, sticky="we", **pad)
-        self.btn_sel_all = ttk.Button(bar2, text="全选", command=lambda: self._set_all_keep(True))
-        self.btn_sel_all.pack(side="left")
-        self.btn_sel_none = ttk.Button(bar2, text="全不选", command=lambda: self._set_all_keep(False))
-        self.btn_sel_none.pack(side="left", padx=4)
-        self.btn_sel_pass = ttk.Button(bar2, text="仅选通过项",
-                                       command=lambda: self._set_all_keep(None))
-        self.btn_sel_pass.pack(side="left")
-        self.var_show_removed = tk.BooleanVar(value=True)
-        self.chk_show_removed = ttk.Checkbutton(
-            bar2, text="显示被序列过滤剔除的项", variable=self.var_show_removed,
-            command=self._apply_filter)
-        self.chk_show_removed.pack(side="left", padx=12)
-        self.btn_export = ttk.Button(bar2, text="导出勾选项…", command=self.export_selected)
-        self.btn_export.pack(side="right")
+        # -- status ---------------------------------------------------------
+        st = tk.Frame(wrap, bg=bg)
+        st.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        st.columnconfigure(0, weight=1)
+        self.lbl_status = tk.Label(st, text="就绪", bg=bg, fg=dim, font=(fam, 8),
+                                   anchor="w")
+        self.lbl_status.grid(row=0, column=0, sticky="w")
+        self.bar = UI.LineBar(st, width=220, height=4)
+        self.bar.grid(row=0, column=1, sticky="e", padx=(12, 0))
 
-        self.btn_overlay = ttk.Button(frm, text="叠加勾选候选", command=self.overlay_all)
-        self.btn_overlay.grid(row=7, column=0, sticky="w", padx=8, pady=3)
+        # -- bottom actions -------------------------------------------------
+        bot = tk.Frame(wrap, bg=bg)
+        bot.grid(row=7, column=0, sticky="ew", pady=(8, 0))
+        bot.columnconfigure(4, weight=1)
 
-        self.btn_stars = ttk.Button(frm, text="星表（findstar 移植版）", command=self.open_star_window)
-        self.btn_stars.grid(row=6, column=0, sticky="w", padx=8, pady=3)
+        self.btn_stop = ttk.Button(bot, text="停止", command=self.stop_scan,
+                                   state="disabled", width=8)
+        self.btn_stop.grid(row=0, column=0, sticky="w")
+        self.btn_overlay = ttk.Button(bot, text="叠加勾选候选", command=self.overlay_all,
+                                      width=13)
+        self.btn_overlay.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.btn_open = ttk.Button(bot, text="在 Siril 中打开所选",
+                                   command=self.open_selected)
+        self.btn_open.grid(row=0, column=2, sticky="w", padx=(8, 0))
+        self.btn_scan = ttk.Button(bot, text="开始扫描", style="Primary.TButton",
+                                   command=self.start_scan, width=14)
+        self.btn_scan.grid(row=0, column=5, sticky="e")
         if not HAVE_SIRIL or self.siril is None:
-            self.btn_stars.configure(state="disabled")
-
-        self.btn_open = ttk.Button(frm, text="在 Siril 中打开所选", command=self.open_selected)
-        self.btn_open.grid(row=6, column=0, sticky="e", **pad)
-        if not HAVE_SIRIL or self.siril is None:
+            # no IPC, nothing to draw on
             self.btn_open.configure(state="disabled")
+            self.btn_overlay.configure(state="disabled")
 
-    def _toggle_top(self):
-        try:
-            self.root.attributes("-topmost", bool(self.var_top.get()))
-        except Exception:               # noqa: BLE001 - not supported everywhere
-            pass
+    # -- small layout helpers ---------------------------------------------
 
-    def _sync_label(self, key):
-        v = self.vars[key].get()
-        txt = f"{v:.0f}" if key in ("minlen", "snr") else f"{v:.1f}"
-        getattr(self, f"lbl_{key}").configure(text=txt)
+    def _param_row(self, parent, row, key, label, lo, hi, dflt, step, fmt):
+        tk.Label(parent, text=label, bg=UI.BG, fg=UI.FG).grid(
+            row=row, column=0, sticky="w", pady=4)
+        w = UI.ValueSlider(parent, lo=lo, hi=hi, step=step, value=dflt, fmt=fmt)
+        w.grid(row=row, column=1, columnspan=2, sticky="ew", padx=(12, 0), pady=4)
+        self.vars[key] = w
+
+    def _set_status(self, text):
+        self.lbl_status.configure(text=text)
+
+    @staticmethod
+    def _short(text, n=76):
+        """Keep a long sequence name from pushing the buttons out of the row."""
+        return text if len(text) <= n else text[:n - 1] + "…"
 
     # -- target ------------------------------------------------------------
 
     def refresh_target(self):
-        self.target = None
-        if self.siril is not None:
-            try:
-                self.target = resolve_target(self.siril)
-            except Exception:           # noqa: BLE001
-                self.target = None
-        if self.target is None:
-            self.lbl_target.configure(text="Siril 没有打开图像或序列，请用“选目录…”按钮")
-        else:
-            self.lbl_target.configure(text=f"{self.target.label}")
+        """Show what Siril has on screen right now - one frame, never the count."""
+        if self.busy:
+            return
+        if self.siril is None:
+            self.lbl_target.configure(text="未连接 Siril", fg=UI.DIM)
+            self._set_status("未连接 Siril，无法读取目标")
+            return
+        self.lbl_target.configure(text="读取中…", fg=UI.DIM)
+        threading.Thread(target=self._resolve_worker, daemon=True).start()
 
-    def pick_folder(self):
-        d = filedialog.askdirectory(title="选择图像目录")
-        if not d:
-            return
-        files = [os.path.join(d, f) for f in os.listdir(d)
-                 if f.lower().endswith(IMAGE_EXTS)]
-        files.sort()
-        if not files:
-            messagebox.showwarning("Meteor Scan", "该目录没有可读的图像文件")
-            return
-        self.target = Target("folder", f"目录 {os.path.basename(d)} · {len(files)} 张", files)
-        self.lbl_target.configure(text=self.target.label)
+    def _resolve_worker(self):
+        try:
+            is_seq, fn = peek_target(self.siril)
+        except Exception:               # noqa: BLE001
+            is_seq, fn = False, None
+        self.q.put(("target", is_seq, fn))
+
+    def _on_target(self, is_seq, fn):
+        if fn:
+            self.lbl_target.configure(text=self._short(os.path.basename(fn)), fg=UI.FG)
+            self._set_status(f"Siril 当前打开的是{'序列' if is_seq else '单帧图像'}")
+        elif is_seq:
+            self.lbl_target.configure(text="未打开图像", fg=UI.DIM)
+            self._set_status("Siril 当前打开的是序列，但读不到帧文件名")
+        else:
+            self.lbl_target.configure(text="未打开图像", fg=UI.DIM)
+            self._set_status("Siril 未打开图像或序列")
+
+    def _siril_wd(self):
+        """Where exports go: Siril's working directory."""
+        wd = self.workdir
+        if wd and os.path.isdir(wd) and os.access(wd, os.W_OK):
+            return wd
+        return None
+
+    def _sequence_open(self):
+        return sequence_open(self.siril)
 
     # -- scan --------------------------------------------------------------
 
     def params(self):
         """Detection parameters.
 
-        暗弱优先 switches the whole seeding stage, not just the gates: a 2 sigma trail
-        never clears a 3 sigma mask, so no later threshold can bring it back.
-
-        These two constructions are mirrored field by field by preset() in
-        tools/regress_trails.py, so the regression numbers are measured on exactly
-        what this window runs. Any change here needs the same change there.
+        Hough (default) runs 3-sigma PPHT seeding. Radon is the faint-trail mode:
+        planned to implement Nir et al. (2018) Fast Radon Transform; currently backed
+        by the 2-sigma faint Hough preset until FRT is integrated.
         """
-        if self.var_sens.get() == "暗弱优先":
+        M = core()
+        interp = INTERP_MAP.get(self.var_interp.get(), "cubic")
+        if self.var_sens.get() == "Radon":
             return M.Params.faint(sag_max=float(self.vars["sag"].get()) / 100.0,
-                                  snr_min=min(20.0, float(self.vars["snr"].get())))
+                                  snr_min=min(20.0, float(self.vars["snr"].get())),
+                                  interp=interp)
         return M.Params(sigma=3.0,                       # seeding only, not a decision
                         cont_min=0.90,                   # fixed: not worth a knob
                         snr_min=float(self.vars["snr"].get()),
-                        sag_max=float(self.vars["sag"].get()) / 100.0)
+                        sag_max=float(self.vars["sag"].get()) / 100.0,
+                        interp=interp)
 
     def start_scan(self):
         if self.busy:
             return
-        if self.target is None or not len(self.target):
-            messagebox.showwarning("Meteor Scan", "没有可扫描的目标")
+        if self.siril is None:
+            messagebox.showwarning("Meteor Scan", "未连接 Siril，无法扫描。")
             return
+        for vs in self.vars.values():       # accept a typed, not yet committed number
+            vs.commit()
         p = self.params()
         min_len = float(self.vars["minlen"].get())
-        seq_mode = self.var_mode.get() == "应用到序列"
-        if seq_mode and self.target.kind == "image":
-            messagebox.showwarning("Meteor Scan", "当前只有一张图，序列过滤需要至少两帧。请改用“仅单帧”。")
+        seq_mode = bool(self.var_mode.get())
+        if seq_mode and not self._sequence_open():
+            self.var_mode.set(False)
+            messagebox.showwarning("Meteor Scan", "Siril 未加载序列")
             return
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.failed.clear()
         self.warned.clear()
-        self.keep: dict[str, bool] = {}
-        self._results: dict[int, dict] = {}
+        self.keep = {}
         self.busy = True
         self.cancel.clear()
+        self._scan_total = 0
         self.btn_scan.configure(state="disabled")
         self.btn_stop.configure(state="normal")
-        self.pb.configure(maximum=len(self.target), value=0)
-        self.lbl_status.configure(text=f"扫描 {len(self.target)} 帧…")
+        self.bar.set(0.0)
+        self._set_status("正在读取 Siril 目标…")
 
-        paths = self.target.paths
-        use_ipc = paths is None
-        if use_ipc:
-            self.lbl_status.configure(text="像素模式：需要逐帧从 Siril 取数据，较慢")
+        threading.Thread(target=self._work, daemon=True,
+                         args=(p, min_len, seq_mode)).start()
 
-        def work():
-            done = 0
-            try:
-                if use_ipc:
-                    for f in self.target.frames:
+    def _work(self, p, min_len, seq_mode):
+        done = 0
+        results: dict[int, dict] = {}
+        try:
+            # Resolve here, not at window open: the user may have switched the
+            # sequence (or the selected frame) while the window was sitting there.
+            target = resolve_target(self.siril)
+            if target is None:
+                self.q.put(("alert", "Siril 未打开图像或序列"))
+                self.q.put(("abort",))
+                return
+            if seq_mode and target.kind != "sequence":
+                self.q.put(("alert", "Siril 未加载序列"))
+                self.q.put(("abort",))
+                return
+            self.q.put(("total", len(target)))
+            if target.kind == "sequence":
+                self.q.put(("status", "读取序列帧列表…"))
+            use_ipc = not target.ensure_paths(self.siril, self._fn_progress, self.cancel)
+            if use_ipc:
+                if self.siril is None:
+                    raise RuntimeError("没有可读的文件列表，且未连接 Siril")
+                self.q.put(("status", "像素模式：逐帧从 Siril 取数据，较慢"))
+                for f in target.frames:
+                    if self.cancel.is_set():
+                        break
+                    arr = self.siril.get_seq_frame_pixeldata(f, preview=False)
+                    _, r = scan_frame_array((f, arr, min_len, p))
+                    results[f] = r
+                    done += 1
+                    self.q.put(("row", f, r, done))
+            else:
+                paths = target.paths
+                jobs = [(i, path, min_len, p) for i, path in enumerate(paths)]
+                # chunks keep the order tidy and let "停止" bite within a few
+                # frames instead of after the whole 600-frame queue
+                with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+                    for start in range(0, len(jobs), 12):
                         if self.cancel.is_set():
                             break
-                        arr = self.siril.get_seq_frame_pixeldata(f, preview=False)
-                        _, r = scan_frame_array((f, arr, min_len, p))
-                        done += 1
-                        self.q.put(("row", f, r, done))
-                else:
-                    jobs = [(i, path, min_len, p) for i, path in enumerate(paths)]
-                    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-                        for i, r in ex.map(scan_one, jobs):
+                        for i, r in ex.map(scan_one, jobs[start:start + 12]):
                             if self.cancel.is_set():
                                 break
+                            results[i] = r
                             done += 1
                             self.q.put(("row", i, r, done))
-            except Exception:           # noqa: BLE001
-                self.q.put(("error", traceback.format_exc()))
-            finally:
-                self.q.put(("done", done))
+            if seq_mode and results and not self.cancel.is_set():
+                self.q.put(("status", "序列过滤：比对相邻帧…"))
+                try:
+                    self._filter(results, p, target)
+                    self.q.put(("filtered", results))
+                except Exception as e:          # noqa: BLE001 - keep the raw rows
+                    self.q.put(("status", f"序列过滤失败：{e}"))
+        except Exception:                       # noqa: BLE001
+            self.q.put(("error", traceback.format_exc()))
+        else:
+            self.q.put(("done", done))
 
-        threading.Thread(target=work, daemon=True).start()
-        self.root.after(80, self._poll)
+    def _fn_progress(self, a, b):
+        self.q.put(("status", f"读取帧列表 {a}/{b}"))
 
-    def _on_mode_change(self, _event=None):
-        mode = self.var_mode.get()
-        self.lbl_mode_hint.configure(
-            text=("仅单帧：每张图独立检测，适合精选图层或人工挑出的合集；少量误报可手工取消勾选。"
-                  "应用到序列：剔除相邻帧同位置重复的静止信号（地景、激光、辉光）和沿射线延续的"
-                  "信号（卫星、飞机、飞鸟）。只看相邻两帧，不会误删同一位置只出现一次的流星。"
-                  if mode == "仅单帧" else
-                  "应用到序列：剔除相邻帧同位置重复的静止信号（地景、激光、辉光）和沿射线延续的"
-                  "信号（卫星、飞机、飞鸟）。只看相邻两帧，不会误删同一位置只出现一次的流星。"
-                  "被剔除项保留在表中（灰色、默认不勾选），可随时勾回。"))
+    def _filter(self, results, p, target):
+        """filter_sequence() over everything the scan found.
+
+        scan_one() hands back the residual of every frame that has candidates;
+        the neighbours of those frames are loaded here (a few per night) - on
+        the worker thread, so the window stays responsive.
+        """
+        M = core()
+        cands = {i: r["candidates"] for i, r in results.items() if r["candidates"]}
+        nrs = {i: r.get("nr") for i, r in results.items() if r.get("nr") is not None}
+        n_total = len(target)
+        for j in {i for c in cands for i in (c - 1, c + 1)}:
+            if j in nrs or not (0 <= j < n_total):
+                continue
+            try:
+                if target.paths:
+                    nrs[j] = M.prepare_frame(target.paths[j], p)["nr"]
+                elif self.siril is not None:
+                    arr = self.siril.get_seq_frame_pixeldata(target.frames[j], preview=False)
+                    nrs[j] = M.prepare_array(arr, p)["nr"]
+            except Exception:               # noqa: BLE001 - an unreadable neighbour is skipped
+                pass
+        return M.filter_sequence(cands, lambda i: nrs.get(i), p,
+                                 M.SeqParams(shift=float(self.vars["shift"].get())
+                                             / p.binning))
+
+    def _on_mode_change(self):
+        """A sequence filter is meaningless without a loaded sequence.
+
+        Checked live, not from the label: the user may have closed the sequence
+        or loaded a single image since the window was refreshed.
+        """
+        if self.var_mode.get() and not self._sequence_open():
+            self.var_mode.set(False)
+            messagebox.showwarning("Meteor Scan", "Siril 未加载序列")
+            return
         # the mode only matters once results exist: a finished scan cannot be
         # re-filtered without the residuals, so tell the user to rescan.
         if self.rows:
-            self.lbl_status.configure(text="应用范围已更改，请重新扫描以生效")
+            self._set_status("应用范围已更改，请重新扫描以生效")
+        elif self.var_mode.get():
+            px = float(self.vars["shift"].get())
+            extra = f"，地景平移 ±{px:.0f} px" if px > 0 else ""
+            self._set_status(f"已启用序列过滤{extra}")
 
     def _poll(self):
         try:
             while True:
                 msg = self.q.get_nowait()
-                if msg[0] == "row":
+                kind = msg[0]
+                if kind == "row":
                     _, i, r, done = msg
-                    self._results[i] = r
                     self._add_rows(i, r)
-                    self.pb.configure(value=done)
-                elif msg[0] == "done":
-                    self.busy = False
-                    self.btn_scan.configure(state="normal")
-                    self.btn_stop.configure(state="disabled")
-                    if self.var_mode.get() == "应用到序列" and not self.cancel.is_set():
-                        self._run_sequence_filter()
-                    self._finish_status()
-                    return
-                elif msg[0] == "error":
-                    self.busy = False
-                    self.btn_scan.configure(state="normal")
-                    self.btn_stop.configure(state="disabled")
-                    messagebox.showerror("Meteor Scan", msg[1][-1500:])
-                    return
+                    self.bar.set(done / max(self._scan_total or done, 1))
+                elif kind == "total":
+                    self._scan_total = msg[1]
+                    self.bar.set(0.0)
+                    self._set_status(f"扫描 {msg[1]} 帧…")
+                elif kind == "target":
+                    self._on_target(msg[1], msg[2])
+                elif kind == "status":
+                    self._set_status(msg[1])
+                elif kind == "alert":
+                    messagebox.showwarning("Meteor Scan", msg[1])
+                elif kind == "abort":
+                    self._aborted()
+                elif kind == "filtered":
+                    self._rebuild(msg[1])
+                elif kind == "done":
+                    self._finished(msg[1])
+                elif kind == "error":
+                    self._failed(msg[1])
         except queue.Empty:
             pass
-        if self.busy:
-            self.root.after(80, self._poll)
-
-    def _run_sequence_filter(self):
-        """filter_sequence() on everything the scan found, then re-populate the table.
-
-        scan_one() hands back the residual of every frame that has candidates; the
-        neighbours of those frames are loaded here (a few per night), on the main
-        thread, which takes a second and keeps the code simple.
-        """
-        if not self._results:
+        except tk.TclError:                 # window closed mid-scan
             return
-        p = self.params()
-        cands = {i: r["candidates"] for i, r in self._results.items() if r["candidates"]}
-        nrs = {i: r["nr"] for i, r in self._results.items() if r.get("nr") is not None}
-        n_total = len(self.target)
-        paths = self.target.paths
-        for j in {i for c in cands for i in (c - 1, c + 1)}:
-            if j in nrs or not (0 <= j < n_total):
-                continue
-            try:
-                if paths:
-                    nrs[j] = M.prepare_frame(paths[j], p)["nr"]
-                elif self.siril is not None:
-                    arr = self.siril.get_seq_frame_pixeldata(self.target.frames[j], preview=False)
-                    nrs[j] = M.prepare_array(arr, p)["nr"]
-            except Exception:               # noqa: BLE001 - an unreadable neighbour is skipped
-                pass
         try:
-            n = M.filter_sequence(cands, lambda i: nrs.get(i), p)
-        except Exception as e:              # noqa: BLE001
-            self.lbl_status.configure(text=f"序列过滤失败：{e}")
+            self._update_count()
+            self.root.after(90, self._poll)
+        except tk.TclError:
             return
-        # Rebuild the rows from the (now annotated) results.
+
+    def _finished(self, done):
+        self.busy = False
+        self.btn_scan.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self.bar.set(1.0)
+        if self.cancel.is_set():
+            self._set_status(f"已停止（停在 {done} 帧，结果保留）")
+            return
+        self._finish_status()
+
+    def _aborted(self):
+        self.busy = False
+        self.btn_scan.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self.bar.set(0.0)
+        self._set_status("已取消：没有可扫描的目标")
+
+    def _failed(self, tb):
+        self.busy = False
+        self.btn_scan.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        messagebox.showerror("Meteor Scan", tb[-1500:])
+
+    def _rebuild(self, results):
+        """Re-populate the table after the sequence filter annotated the rows."""
+        failed, warned = list(self.failed), list(self.warned)   # don't log twice
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.keep.clear()
-        for i in sorted(self._results):
-            self._add_rows(i, self._results[i])
-        self._n_seq_removed = n
+        for i in sorted(results):
+            self._add_rows(i, results[i])
+        self.failed[:] = failed
+        self.warned[:] = warned
+        self._apply_filter()
 
     def _finish_status(self):
         hits = len({row[0] for row in self.rows})
         n_kept = sum(1 for k in self.keep.values() if k)
         n_rm = sum(1 for row in self.rows if row[1].get("seq"))
         msg = f"完成：{hits} 帧有候选" if hits else "完成：没有候选"
-        if self.var_mode.get() == "应用到序列" and n_rm:
+        if self.var_mode.get() and n_rm:
             msg += f"；序列过滤剔除 {n_rm} 条，保留 {n_kept} 条（可勾回）"
         if self.failed:
             msg += f"；{len(self.failed)} 帧读取失败"
         if self.warned:
             msg += f"；{len(self.warned)} 帧是 8 位位图（噪声模型失配，仅供参考）"
-        self.lbl_status.configure(text=msg)
+        self._set_status(msg)
 
     def _add_rows(self, i, r):
         if r.get("warn"):
@@ -594,45 +859,80 @@ class Plugin:
             ang = float(np.degrees(np.arctan2(c["y2"] - c["y1"], c["x2"] - c["x1"])) % 180)
             seq = c.get("seq") or ""
             tag = {"static": "静止", "ray": "连续轨迹"}.get(seq, "")
-            item = self.tree.insert("", "end", values=(
-                "", i, name, f"{c['length_px']:.0f}", f"{ang:.0f}",
-                f"{c['med']:.1f}", f"{c['cont']:.2f}", f"{c.get('width', 0):.1f}", tag))
-            self.keep[item] = not seq
+            keep = not seq
+            item = self.tree.insert("", "end",
+                                    image=(self._chk_on if keep else self._chk_off),
+                                    values=(i, name, f"{c['length_px']:.0f}", f"{ang:.0f}",
+                                            f"{c['med']:.1f}", f"{c['cont']:.2f}",
+                                            f"{c.get('width', 0):.1f}", tag))
+            self.keep[item] = keep
             self.rows.append((i, c, r.get("path"), item))
             if seq:
                 self.tree.item(item, tags=("seq",))
-        try:
-            self.tree.tag_configure("seq", foreground=SEQ_REMOVED_FG)
-        except Exception:                   # noqa: BLE001 - cosmetic
-            pass
-        self._refresh_keep_marks()
+
+    def _mark_keep(self, item):
+        self.tree.item(item, image=(self._chk_on if self.keep.get(item)
+                                    else self._chk_off))
 
     def _refresh_keep_marks(self):
-        for item, k in self.keep.items():
+        for item in self.keep:
             if self.tree.exists(item):
-                vals = list(self.tree.item(item, "values"))
-                if vals:
-                    vals[0] = "☑" if k else "☐"
-                    self.tree.item(item, values=vals)
+                self._mark_keep(item)
 
     def _on_tree_click(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell":
+        if self.tree.identify_region(event.x, event.y) not in ("tree", "cell"):
             return
-        if self.tree.identify_column(event.x) != "#1":
+        if self.tree.identify_column(event.x) != "#0":
             return
         item = self.tree.identify_row(event.y)
         if item and item in self.keep:
             self.keep[item] = not self.keep[item]
-            self._refresh_keep_marks()
+            self._mark_keep(item)
+            self._update_count()
 
     def _set_all_keep(self, value):
         """True = all, False = none, None = only what the sequence filter kept."""
+        if not self.rows:
+            return
+        if value is not None:
+            # Both wipe whatever the user has ticked by hand, so ask first -
+            # same behaviour as Siril's include-all / exclude-all buttons.
+            n = len(self.rows)
+            msg = (f"勾选全部 {n} 条候选？\n已有勾选会被覆盖。" if value else
+                   f"取消全部 {n} 条候选的勾选？\n已有选择会被清除。")
+            if not messagebox.askyesno("Meteor Scan", msg):
+                return
         for item in self.keep:
             if value is None:
                 self.keep[item] = not self.tree.item(item, "tags")
             else:
                 self.keep[item] = value
         self._refresh_keep_marks()
+        self._update_count()
+
+    def _toggle_selected(self):
+        """Flip the check mark of every selected row (Siril's third button)."""
+        sel = self.tree.selection()
+        if not sel:
+            self._set_status("先在表格里选中行，再点这个按钮")
+            return
+        n = 0
+        for item in sel:
+            if item in self.keep:
+                self.keep[item] = not self.keep[item]
+                self._mark_keep(item)
+                n += 1
+        self._update_count()
+        if n:
+            self._set_status(f"已切换 {n} 行的勾选")
+
+    def _update_count(self):
+        total = len(self.rows)
+        if not total:
+            self.lbl_count.configure(text="")
+            return
+        checked = sum(1 for row in self.rows if self.keep.get(row[3]))
+        self.lbl_count.configure(text=f"已选 {checked} / {total}")
 
     def _apply_filter(self):
         """Hide or show the rows the sequence filter removed."""
@@ -654,14 +954,23 @@ class Plugin:
         if not sel:
             messagebox.showinfo("Meteor Scan", "没有勾选任何候选")
             return
-        base = filedialog.asksaveasfilename(
-            title="导出勾选的候选", defaultextension=".csv",
-            filetypes=[("CSV 文件", "*.csv")], initialfile="meteor_candidates.csv")
-        if not base:
+        wd = self._siril_wd()
+        if wd is None:
+            messagebox.showerror("Meteor Scan",
+                                 "无法与 Siril 通信或工作目录不可写，不能导出")
             return
+        base = os.path.join(wd, "meteor_candidates.csv")
+        k = 1
+        while os.path.exists(base) or os.path.exists(base[:-4] + ".json"):
+            base = os.path.join(wd, f"meteor_candidates_{k}.csv")
+            k += 1
         p = self.params()
-        meta = dict(plugin_version=VERSION, mode=self.var_mode.get(),
-                    min_len_px=float(self.vars["minlen"].get()), params=dataclasses.asdict(p))
+        meta = dict(plugin_version=VERSION,
+                    algorithm=self.var_sens.get(),
+                    mode="应用到序列" if self.var_mode.get() else "仅单帧",
+                    min_len_px=float(self.vars["minlen"].get()),
+                    landscape_shift_px=float(self.vars["shift"].get()),
+                    params=dataclasses.asdict(p))
         rows = []
         for i, c, path in sel:
             rows.append(dict(frame=i, file=os.path.basename(path) if path else f"frame {i}",
@@ -683,7 +992,7 @@ class Plugin:
         except Exception as e:              # noqa: BLE001
             messagebox.showerror("Meteor Scan", f"导出失败：\n{e}")
             return
-        self.lbl_status.configure(text=f"已导出 {len(rows)} 条 -> {os.path.basename(base)} (+ .json)")
+        self._set_status(f"已导出 {len(rows)} 条 -> {base} (+ .json)")
 
     # -- overlay -----------------------------------------------------------
     # sirilpy exposes the display overlay: siril.overlay_add_polygon() draws on top of
@@ -730,7 +1039,7 @@ class Plugin:
                     color=0xFF3322FF if sel else 0xFFAA00FF,
                     legend=f"{i + 1}"))
             except Exception as e:          # noqa: BLE001
-                self.lbl_status.configure(text=f"叠加失败：{e}")
+                self._set_status(f"叠加失败：{e}")
                 return False
         return True
 
@@ -758,23 +1067,13 @@ class Plugin:
                     == os.path.normcase(os.path.abspath(path))):
                 self.siril.cmd("load", f'"{path}"')
             if self._draw_candidates(cands):
-                self.lbl_status.configure(
-                    text=f"已在 Siril 叠加层标出 {len(cands)} 条勾选候选（不写文件）")
+                self._set_status(f"已在 Siril 叠加层标出 {len(cands)} 条勾选候选（不写文件）")
         except Exception as e:              # noqa: BLE001
             messagebox.showerror("Meteor Scan", f"叠加失败：\n{e}")
 
-    def open_star_window(self):
-        try:
-            from starwindow import StarWindow
-        except Exception as e:           # noqa: BLE001
-            messagebox.showerror("星表", f"无法加载 starwindow.py：{e}")
-            return
-        StarWindow(self.root, self.siril,
-                   on_status=lambda t: self.lbl_status.configure(text=t))
-
     def stop_scan(self):
         self.cancel.set()
-        self.lbl_status.configure(text="正在停止…")
+        self._set_status("正在停止…")
 
     # -- actions -----------------------------------------------------------
 
@@ -801,12 +1100,9 @@ class Plugin:
     def _open_and_mark(self, path, cand):
         """Load the frame if needed, then box the candidate so it shows up in Siril.
 
-        Two things this has to get right:
-
-        * the path must be quoted. Siril splits the command line on spaces and sirilpy
-          joins arguments without quoting, so "load I:/DCIM/2026.08.12 英仙座流星雨/..."
-          arrives as two arguments and Siril reports the folder as missing.
-        * boxselect takes top-down image coordinates, the same as the detector.
+        Two things matter: the path must be quoted (sirilpy joins arguments without
+        quoting, so a path containing a space arrives as two arguments), and
+        boxselect takes top-down coordinates, the same as the detector.
         """
         cur = None
         try:
@@ -858,24 +1154,40 @@ def main():
     if not HAVE_TK:
         raise SystemExit("this python has no tkinter; Siril's own venv does")
 
+    root = tk.Tk()
+    root.withdraw()                     # no white flash before the theme lands
+    UI.apply_theme(root)
+    ico = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "assets", "icon.ico")
+    if os.path.exists(ico):
+        try:
+            root.iconbitmap(default=ico)     # Windows picks the right size
+        except tk.TclError:
+            pass
     try:
-        import ttkthemes                    # noqa: F401
-    except ImportError:
-        # Siril's helper pip-installs into its own venv; harmless if it fails.
-        if HAVE_SIRIL:
-            try:
-                s.ensure_installed("ttkthemes")
-            except Exception:               # noqa: BLE001 - offline, no pip, ...
-                pass
+        root._icon = UI.app_icon(root, 32)   # keep a reference or Tk drops it
+        root.iconphoto(True, root._icon)
+    except tk.TclError:
+        pass
+    Plugin(root)
 
-    themed = False
+    # centre on screen, clamped to what the display actually has
+    root.update_idletasks()
+    w = min(880, root.winfo_screenwidth() - 60)
+    h = min(600, root.winfo_screenheight() - 90)
+    x = max(0, (root.winfo_screenwidth() - w) // 2)
+    y = max(0, (root.winfo_screenheight() - h) // 2 - 30)
+    root.geometry(f"{w}x{h}+{x}+{y}")
+    root.deiconify()
+    root.lift()
+    # Siril starts us from a background process, so Windows may keep the new
+    # window behind it. Flash on top for a moment, then behave like a normal
+    # window again (GXT is not always-on-top either).
     try:
-        from ttkthemes import ThemedTk
-        root = ThemedTk(theme="arc")
-        themed = True
-    except Exception:                       # noqa: BLE001 - ttkthemes is optional
-        root = tk.Tk()
-    Plugin(root, themed=themed)
+        root.attributes("-topmost", True)
+        root.after(250, lambda: root.attributes("-topmost", False))
+    except tk.TclError:
+        pass
     root.mainloop()
 
 

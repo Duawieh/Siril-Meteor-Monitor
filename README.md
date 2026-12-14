@@ -1,36 +1,69 @@
 # Siril Meteor Monitor
 
-在 Siril 的 light 序列里自动找**流星轨迹**。逐帧检测，不依赖堆栈，所以跟踪漂移、场旋、
-蒙光渐变和天光变化都不影响结果。可以直接扫描 Siril 当前打开的序列或单张图，
-也可以选一个目录；结果在 Siril 自己的叠加层上画出来，双击某一行就在 Siril 里打开对应帧。
+在 light 序列里自动找**流星轨迹**。逐帧检测，不依赖堆栈，所以跟踪漂移、场旋、
+蒙光渐变和天光变化都不影响结果。
 
-- 运行环境：**Siril >= 1.3.6**，依赖 `numpy`、`opencv-python`（Siril 自带的 Python 环境里通常已有）
-- 当前版本：插件 **v0.2.0**
+作为 Siril 插件运行：扫描 Siril 当前打开的序列或单张图，结果画在 Siril 自己的
+叠加层上，双击某一行就在 Siril 里打开对应帧。
+
+- 当前版本：**v0.3.0**
 
 ---
 
+## 运行环境
+
+插件由 Siril 自带的 Python 解释器执行，不需要单独装 Python 或 `sirilpy`。
+
+| 条件 | 版本 / 说明 | 必需 |
+|---|---|---|
+| **Siril** | >= 1.3.6（脚本 API + `sirilpy` 由它提供） | 是 |
+| **Python** | Siril 内置 venv；Windows 通常是 `%LOCALAPPDATA%\siril\venv`，实测 3.12.9 | 是 |
+| `numpy` | Siril venv 自带 | 是 |
+| `opencv-python` | 提供 `cv2`，检测核心全程依赖 | 是 |
+| `tkinter` | 插件窗口，Python 标准库，但精简版解释器可能裁掉 | 是 |
+| `sirilpy` | 与 Siril 通信，随 Siril 安装，不要自己 pip 装 | 是 |
+
+版本基线（作者实测）：Siril 1.4.4 / Python 3.12.9 / numpy 2.5.1 / opencv 5.0.0 / sirilpy 1.0.25。
+代码用了 PEP 604 注解（`str | None`），Python 至少 3.10。
+
+系统 Python 通常装不齐这些（尤其是 `tkinter` 和 `sirilpy`）。直接用 Siril 的 venv，
+不要自己 `pip install sirilpy` —— 它必须和 Siril 本体的 IPC 协议匹配。
+
+命令行模式（`meteor_scan.py`）不需要 Siril、`sirilpy` 或 `tkinter`，只要 `numpy` +
+`opencv-python` 就能跑。
+
+
 ## 安装
 
-Siril 只会把 `%APPDATA%\siril\scripts\` 里的文件列进“脚本”菜单。不要把源码复制进去，
-那样每次改代码都要再复制一遍；仓库里自带一个几行的启动器 `MeteorMonitor.py`，
-它只负责把 Siril 指向本仓库的检出目录。
+Siril 只会把脚本目录里的文件列进“脚本”菜单：Windows 是 `%APPDATA%\siril\scripts`，
+Linux 是 `~/.config/siril/scripts`（或 `~/.local/share/siril/scripts`），macOS 是
+`~/Library/Application Support/siril/scripts`。不要把源码复制进去，那样每次改代码都要
+再复制一遍；仓库里自带一个几行的启动器 `MeteorMonitor.py`，它把 Siril 指向本仓库。
 
 1. 克隆本仓库到你喜欢的位置。
-2. 把 `MeteorMonitor.py` 复制到 `%APPDATA%\siril\scripts\`。
-3. 改启动器里的 `REPO_DIR` 为本仓库的路径（或者设置环境变量 `SIRIL_SCRIPTS_REPO`）。
+2. 把 `MeteorMonitor.py` 复制到上面那个脚本目录。
+3. 让启动器找到仓库，三选一：
+   - 设置环境变量 `SIRIL_SCRIPTS_REPO` 为仓库路径；
+   - 在启动器旁边新建 `meteor_monitor_repo.txt`，写一行仓库绝对路径；
+   - 或者干脆把源码也复制进脚本目录（此时启动器直接用自己所在目录）。
 4. 在 Siril 里执行 `reloadscripts`（或重启），脚本菜单里出现 `MeteorMonitor.py`。
 
 ```bash
 git clone https://github.com/Duawieh/Siril-Meteor-Monitor.git
-copy Siril-Meteor-Monitor\MeteorMonitor.py "%APPDATA%\siril\scripts\"
+cp Siril-Meteor-Monitor/MeteorMonitor.py "<脚本目录>/"
 ```
 
 ---
 
 ## 用法
 
-打开 Siril，加载一个序列或一张图，然后从脚本菜单运行。插件会读取 Siril 当前打开的
-目标；“选目录…”可以改为扫描任意目录（FITS、TIFF、PNG、JPEG 等所有 Siril 能读的格式）。
+打开 Siril，加载一个序列或一张图，然后从脚本菜单运行。目标只来自 Siril：窗口里的
+「目标」默认显示“自动”，点「刷新」才读取并显示 Siril 当前打开的那一帧（即使是序列，
+也只显示屏幕上这一帧，不展开序列长度）。真正的图像加载发生在点「开始扫描」之后，
+所以开窗期间在 Siril 里换序列、换帧都不会让插件处理错对象。
+
+插件不读、不写 Siril 规则以外的位置：输入全部经 Siril 的帧索引取得，导出默认写到
+Siril 的工作目录；连接不上 Siril 时直接报错，不会猜路径。
 
 ### 两种应用范围
 
@@ -39,36 +72,120 @@ copy Siril-Meteor-Monitor\MeteorMonitor.py "%APPDATA%\siril\scripts\"
 | **仅单帧** | 每张图独立检测 | 人工挑出来的图层合集、单张图、不是时间序列的一组图 |
 | **应用到序列** | 单帧检测 + 时序过滤 | 真正连续拍摄的序列 |
 
+窗口里勾选「应用到序列」就是第二种；不勾就是仅单帧。勾选时会即时向 Siril
+确认当前是否真的加载了序列，没有就提示“Siril 未加载序列”并取消勾选。
+
 单帧上，一条屋顶反光边、一束激光、一颗卫星和一颗流星是同一种东西：细、直、连续的亮线，
 所有门槛都能通过。能把它们分开的只有时间——流星只在一张里出现，下一帧同一位置和沿射线
 方向都没有它。序列模式只比较**相邻两帧**（t−1 / t+1），绝不看得更远，所以同一位置在不同
-夜晚出现的两颗流星都会保留：
+夜晚出现的两颗流星都会保留。时序过滤按**两阶段**顺序执行：
 
-- **静止**：同一线段在相邻帧同一位置同样亮 → 地景、激光束、传感器辉光
-- **连续轨迹**：沿射线方向在相邻帧有新的信号，而本帧同位置没有 → 卫星、飞机、飞鸟
+1. **先筛静止（`static`）**：先遍历全序列，同一线段在相邻帧同一位置同样亮 → 判为地景、
+   屋顶反光边、激光束或传感器辉光，并将这些已确认的固定亮线从后续比对视图中遮蔽。
+2. **再筛连续轨迹（`ray`）**：仅对剩余候选检查沿**拟合弧线**方向在相邻帧是否出现新的续段
+   （同时核验本帧同一窗口未亮起）→ 判为卫星、飞机或飞鸟。先遮蔽地景再查射线，可避免
+   流星恰好指向固定亮线时被误杀为卫星。沿轨间隙的合并上限为 **最短长度的一半**（默认
+   192 px → 96 px）：同一颗流星被噪声切断的间隙不会超过这个值，更宽的间隙按两个独立
+   候选处理。
 
-被剔除的候选不会消失：它们保留在表格里，灰色、默认不勾选，随时可以勾回来。
+单帧门槛里还有一条**火流星宽度豁免**：候选宽于 `width_max`（5 binned px）时，若它在
+**未模糊**的 binned 帧上的 95 百分位峰值 ≥ 40× 无模糊噪声，且两侧翼为天空，仍放行。
+binned + 模糊后的峰值分不开火流星和宽屋顶（40px 暗屋顶也能到 26σ），但未模糊时火流星
+核心约 60×、屋顶约 3×，相差一个数量级。长宽比不能替代这个判断：实测 3 颗亮星的
+96–130px 星痕宽度均为 3.0px、长宽比 35–40，任何长宽比门都挡不住。
+
+> **关于赤道仪跟踪下的地景移动**：赤道仪跟踪时星点不动，地景以恒星速率（15.04 ″/s）
+> 逐帧漂移，「静止」规则默认只查同一像素，会把地景漏判成流星。本插件**不要求**先做任何
+> 对齐，而是用「**地景平移 px**」参数让 Pass 1 在相邻帧搜索地景的 2-D 平移：先找到邻帧上
+> 同一条线移动到了哪里，再按这个偏移把它遮蔽掉，后续比对就不再被它干扰。
+> - **赤道仪跟踪且画面含地景**：按角分辨率估算每帧漂移量（见「参数」节），填入地景平移。
+> - **固定三脚架 / 纯星空**：地景不动，或根本没有地景，保持 **0**（0 = 只查同一像素，
+>   也省掉无谓的平移搜索开销）。
+> - **不要先做星点配准**：配准会把星点钉死、让地景反而移动起来，与赤道仪原片是两回事。
+
+被剔除的候选不会消失：它们保留在表格里，灰色、默认不勾选，随时可以勾回。
+
+**弧线（广角 / 鱼眼）**：时序过滤的两步都沿候选**自身拟合的弧线**走，而不是直线弦。
+单个候选的路径先用 `arcmeasure.track_ridge()` 沿山脊爬行（先粗扫一条抛物线把弧线框住，
+再用 ±3px 窄窗迭代重定中心，0 %–18 % 矢高的实测精度 ±0.1 %），明显弯曲（矢高 ≥ 2px）时
+再拟合一个**几何圆**（Gauss–Newton 最小化径向距离，消除小圆弧偏差）。Pass 1 沿这条弧线
+在邻帧取中位数判静止，Pass 2 沿同一条弧线向两端延伸找续段——鱼眼镜头下卫星的圆弧轨迹
+从 0 % 到 15 % 矢高都能被正确判为 `ray`，而同帧只在弧线一端出现的流星不会被误杀。
+
+**弧段串联**：Hough 只认直线，一条弯曲的流星会被它切成若干短弦——有的首尾相接，有的互相
+重叠，相邻弦的方向差约为 8 × 矢高 / 弧长（5 % 矢高的弧约 7–8°），超过直线合并的 6° 容差，
+于是每段各成一行，弧度门按段测出的弯曲也比整弧偏小。检测器在直线合并之后用
+`_chain_arcs()` 把它们接回去：对方向差在容差内的每一对弦，把四种端点配对各跑一次
+`track_ridge()`，**山脊说了算，不是端点几何**——
+
+- 四个端点都必须落在接起来的山脊上（≤ 8 px）。这一条专门否决把弦「折回」链上的配对：
+  折回时两个远端落在链中段、两个近端悬在跟踪跨度之外；
+- 接起来的山脊连续（≥ 1.5σ 的站 ≥ 80 %），中位亮度不低于较暗一段的 0.7 倍；
+- 沿**均匀 1 px 网格**读山脊上的残差值，连续低于 1.5σ 的段不得超过 `min_len / 2`。
+  不能用 `track_ridge` 返回的站点读——它只保留 13 样本峰值 > 1.5σ 的站，空隙里活下来的
+  站恰恰是被挑出来的亮点，读它们会报「有信号」（实测：两条间隔 40 px 的共线直线，按站点读
+  最长暗段 5 px，按均匀网格读 40 px）；
+- 完全落在链内部的弦（Hough 对同一段弧给出两角度略异的重复）直接吸收，不再成行；
+- 取接起来最长的配对。合成测试：0–10 % 矢高、240 / 400 px 弦长、7σ / 4σ 亮度共 13 例
+  全部接成 1 条；两条共线直线间隔 40 px、两条平行线、两条弧、弧与切线等 10 个反例全部
+  保持分开。9 张真实流星图串联前后候选完全一致（直流星，矢高 ≤ 1.1 %），600 张深空原图
+  默认参数下 0 候选。
+
+> 间距 < 10 px 的两条轨迹保守地**不**串联，留给用户判断；串联后的整弧比上限多 5 % 相对
+> 容差（Hough 端点略过冲，恰好画在上限上的合成弧接整后读 10.19 %）。
 
 ### 结果表
 
-- 第一列是**保留**勾选框，单击切换；“全选 / 全不选 / 仅选通过项”批量操作。
-- “显示被序列过滤剔除的项”控制被剔除行是否可见。
+- 第一列是**保留**复选框，单击切换。表格上方的三个图标按钮依次是：全部不选、全部勾选、
+  把选中行在勾选/不勾选之间切换；前两个会先弹确认，因为它们会覆盖手工勾选。
+- “显示剔除项”开关控制被序列过滤剔除的行是否可见（灰色、默认不勾选）；右侧的
+  “仅选通过项”只勾选通过序列过滤的行。所有控件都有悬停提示。
 - 双击某一行：在 Siril 里打开该帧，并用选框标出这条候选；“叠加勾选候选”把当前勾选的
   候选画在 Siril 的叠加层上（不写文件）。
 - “导出勾选项…”：把勾选的行写成 **CSV**（`utf-8-sig`，Excel 直接打开）和 **JSON**
-  （附带的检测参数），两个文件并排。
+  （附带的检测参数），两个文件并排，写到 Siril 的工作目录，文件名是
+  `meteor_candidates.csv`（重名时自动加 `_1`、`_2`）。不弹保存对话框，
+  也不会写到工作目录以外；目录不可写时直接报错。
 
 ### 参数
 
-- **最短长度 px**：低于此长度的线段不考虑，默认 160。
+- **最短长度 px**：低于此长度的线段不考虑。值域 **32–2048**，默认 **192**（原图像素，内部按
+  binning 换算）。默认值取 192 而不是 96：实测 600 张深空原图上 `Hough` 在 96 px 时多出 27 条
+  误报（全是亮星随场旋漂移留下的 96–130px 短星痕），160 px 以上全部消失，192 留出余量。
 - **亮度（积分 SNR）**：线段中位信噪比 × √长度。
 - **最大弯曲 %**：矢高 / 弦长，针孔投影下真流星应为 0，实测值来自镜头畸变。
-- **灵敏度**：`标准` 用 3σ 掩膜播种；`暗弱优先` 把播种阈值降到 2σ 并整体放宽门槛。
-  一条 2σ 的轨迹过不了 3σ 掩膜，后面怎么放宽都没用，所以必须换整套参数。
+  序列过滤的射线续段检测**沿候选自身拟合的弧线**延伸（见下文「弧线」一段），不再用直线；
+  Hough 切出的弧段也在这一步之前接回整弧（见「弧段串联」）。
+- **地景平移 px**：序列过滤 Pass 1（静止剔除）在相邻帧搜索地景 2-D 平移的范围（±，
+  **原图像素**，内部按 binning 换算）。默认 **0**，只查同一像素。赤道仪跟踪且画面含地景时
+  **必须**调大，否则地景会漏判。估算公式（角分辨率换算）：
+  - 像元角分辨率（″/px）= 206.265 × 像元尺寸(µm) ÷ 焦距(mm)
+  - 每帧漂移 px = 曝光秒数 × 15.04 ″/s ÷ 像元角分辨率（″/px）
+  - 算例：30 s 曝光、像元 3.76 µm、焦距 200 mm → 3.88 ″/px，每帧漂移 30 × 15.04 ÷ 3.88 ≈
+    **116 px** → 平移阈值设 **130**（留 10–15 % 余量）。
+  - **调大**：长焦（> 100 mm）、长曝光（> 10 s）、像元小、赤道仪跟踪精度差 / 有周期性误差。
+  - **调小**：短焦广角（< 50 mm，每帧漂移仅几 px）、短曝光（< 5 s）、固定三脚架（设 0）、
+    纯星空无地景（设 0，避免无谓搜索拖慢 Pass 1）。
+  - 注意：地景沿轨道方向（线段自身方向）的移动不可观测，只提取**垂直分量**用于邻帧遮蔽。
+- **检测算法**：
+  - `Hough`（默认）：渐进概率霍夫变换（PPHT），3σ 掩膜播种，抗亮星与地景干扰、误报低。
+  - `Radon`：暗弱轨迹模式，规划采用 Nir et al. (2018) 快速 Radon 变换（见下方开发备忘）；
+    当前版本暂以 2σ 播种 + 放宽门槛的低阈值 Hough 作为过渡实现（一条 2σ 轨迹过不了
+    3σ 掩膜，单调后端门槛救不回来，因此需要整套低阈值预设）。
+- **背景插值**：背景模型（64×64 块网格 DBE）的上采样方法。
+  - `双三次 (cubic)`：默认，背景平滑，适合常规星空渐变。
+  - `双线性 (linear)`：无双三次过冲振铃，速度略快。
+  - `3×3中值+双三次 (median3)`：先对块网格做 3×3 中值滤波再插值（SExtractor
+    `BACK_FILTERSIZE=3` 策略），可大幅压制亮星 / 火流星 / 大面积亮斑周围的**负晕**
+    （实测一个亮斑周围：cubic −72.7σ、linear −108.6σ、median3 −2.4σ）。含火流星或
+    大面积亮斑的画面建议选它。
 
-实测基线（9 张流星图层、600 张深空原图）：标准预设 7 条 / 11 条，暗弱预设 11 / 11；
-600 张原图上标准 0 候选、暗弱 1 条（一条真卫星轨迹）。只对线性原始帧有效；
-8 位成品图上会多出噪声候选。
+实测基线（9 张流星图层、600 张深空原图，`min_len=160` 基线）：`Hough` 7 条 / 11 条，
+`Radon`（2σ 过渡预设）11 / 11；600 张原图上 `Hough` 0 候选、`Radon` 1 条（一条真卫星
+轨迹）。**`min_len=96` 时的代价**：600 张原图上 `Hough` 的误报从 0 涨到 **27**，全部是
+视场里 3 颗亮星留下的 96–130px 短星痕（随场旋逐帧漂移），160 px 以上全部消失。96 px
+适合人工挑选的图层合集或已确认无亮星残留的画面；深空长序列保持默认 **192** 即可。
+只对线性原始帧有效；8 位成品图上会多出噪声候选。
 
 ---
 
@@ -77,14 +194,17 @@ copy Siril-Meteor-Monitor\MeteorMonitor.py "%APPDATA%\siril\scripts\"
 不开 Siril 也能跑：
 
 ```bash
-python meteor_scan.py scan     X:/data/lights --min-len-px 320 --annotate 10
-python meteor_scan.py scan     X:/data/nightscape --sequence
-python meteor_scan.py transient X:/data/lights --group 20
-python meteor_scan.py selftest X:/data/lights/Light_0001.fit
+python meteor_scan.py scan     <目录>/lights --annotate 10
+python meteor_scan.py scan     <目录>/nightscape --sequence
+python meteor_scan.py transient <目录>/lights --group 20
+python meteor_scan.py selftest <目录>/lights/Light_0001.fit
 ```
 
-- `scan`：逐帧线性检测，结果写到 `results.csv`。加 `--sequence` 会在相邻帧之间做上面的
-  时序过滤，被剔除的行保留在 CSV 里，`seq` 列标明 `static` / `ray`。
+- `scan`：逐帧线性检测（默认最短长度 `--min-len-px 192`，值域 32–2048），结果写到 `results.csv`。
+  加 `--sequence` 会在相邻帧之间做上面的两阶段时序过滤，被剔除的行保留在 CSV 里，
+  `seq` 列标明 `static` / `ray`。`--interp cubic|linear|median3` 选背景插值方法。
+  `--shift <px>` 设地景平移搜索范围（原图像素，默认 0）：赤道仪跟踪且含地景时按
+  每帧漂移量填入（见「参数」节公式），Pass 1 会在 ±此值的方块内搜索邻帧上地景移到了哪里。
 - `transient`：按组做中值堆栈再找残差，不限形状，较慢，用来交叉验证“什么都没找到”。
 - `selftest`：往一张真实原图里注入一条已知亮度的轨迹，证明检测器对**你的**数据有反应。
   只有这样得出的“没找到”才可信。
@@ -96,25 +216,58 @@ python meteor_scan.py selftest X:/data/lights/Light_0001.fit
 | 文件 | 说明 |
 |---|---|
 | `meteor_scan.py` | 检测核心：背景模型、Hough 播种、各项门槛、时序过滤、命令行 |
-| `arcmeasure.py` | 沿候选测量弯曲度（矢高） |
-| `starfind.py` / `startable.py` / `starwindow.py` | Siril `findstar` 的 Python 移植，及星表窗口 |
-| `gui.py` | 浏览器调参面板 |
-| `native/` | 实验性的 C++/CUDA 版本，见 `native/build.bat` |
-| `tools/regress_trails.py` + `tools/trail_truth.json` | 回归测试：用人眼确认过的真值检查检测器 |
+| `arcmeasure.py` | 沿候选山脊爬行并拟合抛物线 / 几何圆（矢高测量与弧线延伸共用） |
+| `sirilui.py` | 插件窗口的深色主题与自绘滑块、进度条（对齐 Siril 原生对话框的观感） |
+| `assets/meteor-icon.svg` | 图标矢量源（无损工程）；PNG/ICO 是它的栅格化结果 |
 
-### 回归测试
+开发目录 `tools/`（回归脚本、真值表）留在本地不入库，其中真数据路径指向作者自己的
+机器，对别人没有意义。
 
-```bash
-python tools/regress_trails.py                  # 单帧检测，两个预设
-python tools/regress_trails.py --sequence       # 时序过滤
-```
+---
 
-测试图像**不在仓库里**。`tools/trail_truth.json` 列出了需要的目录、每个文件的真值轨迹
-（以全分辨率像素坐标给出）以及为什么某条轨迹被归为可选或仅暗弱预设可见。
-把 `path` 改成你自己的目录即可；缺少的集合会被跳过。
+## 开发备忘：Radon 模式（Nir et al. 2018 FRT）
+
+> 备忘：后续版本在 **`Radon`**（原暗弱）模式中实现快速拉东变换（Fast Radon Transform, FRT），
+> **默认不采用**（默认算法保持 `Hough`）。
+
+- **为什么保留 `Hough` 为默认**：`Hough` 在带地景、亮星密集的业余长曝光序列上抗干扰强、
+  误报极低；而 Radon 沿整条直线累加灰度，对未遮蔽的亮星和亮地景高度敏感。
+- **为什么在 `Radon` 模式引入 FRT**：`Hough` 必须先做单像素阈值二值化（低于 ~2σ 时掩膜
+  会被噪声淹没），单像素 1σ–2σ 的极暗细丝轨迹无法播种。Nir, Zackay & Ofek (2018) 提出的
+  FRT 跳过单像素硬阈值，直接以 $O(N^2 \log N)$ 在图像空间沿全部方向与位置做分治线段积分，
+  再按积分信噪比筛选，在白噪声假设下达到匹配滤波意义上的最优灵敏度。
+- **后续实现要点**：
+  1. **亮星与高亮区预遮蔽**：FRT 运行前先屏蔽孤立亮星与过曝亮斑（置 0 或以局部噪声填充），
+     避免两颗亮星连线抬高整条路径的 Radon 积分；含大面积地景的画面优先走 `Hough`。
+  2. **复用现有前后端**：输入直接复用 `prepare_frame()` 的背景残差与 `1.4826 × MAD` 噪声
+     归一化；FRT 提取出的候选线段仍走现有的山脊重定位、侧翼/宽度/弯曲度门控及两阶段时序过滤
+     （先 `static` 后 `ray`）。
+  3. **现状说明**：在 FRT 落地之前，界面中的 `Radon` 选项暂由 2σ 低阈值 Hough（`Params.faint`）
+     承担过渡实现。
+
+---
+
+## 参考文献
+
+本项目采用纯经典图像处理与统计方法（不使用深度学习），核心步骤对应以下公开文献：
+
+- **网格背景估计**（`meteor_scan.py` 中的 `background()`，简化自网格采样 + 双三次插值思路）：
+  Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics Supplement Series*, 117(2), 393–404. https://doi.org/10.1051/aas:1996164
+- **稳健噪声尺度估计**（`1.4826 × MAD`）：
+  Rousseeuw, P. J., & Croux, C. (1993). Alternatives to the Median Absolute Deviation. *Journal of the American Statistical Association*, 88(424), 1273–1283. https://doi.org/10.1080/01621459.1993.10476408
+- **法线式霍夫变换**（以 $\rho = x\cos\theta + y\sin\theta$ 消除垂直线斜率无穷大问题）：
+  Duda, R. O., & Hart, P. E. (1972). Use of the Hough transformation to detect lines and curves in pictures. *Communications of the ACM*, 15(1), 11–15. https://doi.org/10.1145/361237.361242
+- **渐进概率霍夫变换**（OpenCV `cv2.HoughLinesP` 底层算法）：
+  Matas, J., Galambos, C., & Kittler, J. (2000). Robust detection of lines using the progressive probabilistic Hough transform. *Computer Vision and Image Understanding*, 78(1), 119–137. https://doi.org/10.1006/cviu.1999.0831
+- **宽视场长曝光流星的 Hough 检测与级联规则过滤**：
+  Gural, P. S. (2008). Algorithms and software for meteor detection. *Earth, Moon, and Planets*, 102(1–4), 269–275. https://doi.org/10.1007/s11038-007-9161-7  
+  Towner, M. C., Cupák, M., Deshayes, J., et al. (2020). Fireball streak detection with minimal CPU processing requirements for the Desert Fireball Network data processing pipeline. *Publications of the Astronomical Society of Australia*, 37, e008. https://doi.org/10.1017/pasa.2019.48
+- **天文条痕检测方法对比与理论灵敏度界限**（点源拉长 vs. Hough vs. 快速 Radon 变换）：
+  Nir, G., Zackay, B., & Ofek, E. O. (2018). Optimal and efficient streak detection in astronomical images. *The Astronomical Journal*, 156(5), 229. https://doi.org/10.3847/1538-3881/aaddff
 
 ---
 
 ## 许可证
 
-MIT
+本项目按 **GPL-3.0-or-later** 发布，全文见 `LICENSE`。Siril 及其 Python 接口 `sirilpy`
+同为 GPL-3.0-or-later。

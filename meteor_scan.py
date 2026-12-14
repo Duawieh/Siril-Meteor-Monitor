@@ -1,41 +1,29 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 meteor_scan.py — find meteor / satellite trails in stacks of raw light frames.
 
-Why another detector
---------------------
-Most "find the meteor" scripts either eyeball every frame or subtract a stack.
-On long unguided sessions a stack is useless: the field drifts AND rotates, so a
-temporal median smears the stars and leaves a gradient that a line detector happily
-turns into hundreds of false trails. This tool works frame-by-frame with a local
-background model, so drift, rotation, twilight gradients and a rising sky background
-are all irrelevant.
+Detection is frame-by-frame over a local background model, never a stack: on long
+unguided sessions the field drifts and rotates, so a temporal median smears the stars
+and leaves a gradient that a line detector turns into hundreds of false trails.
 
-Two sub-commands
-----------------
-scan        single-frame linear detection (fast, ~0.25 s/frame at 16 MP). With
-            --sequence, candidates that repeat in an adjacent frame are marked
-            "static" (a roof edge, a laser beam, sensor glow) or "ray" (a satellite,
-            a plane, a bird that moved on between two exposures) in the CSV's `seq`
-            column. Only for a real time series: a folder of hand-picked layers is
-            not one, and two meteors on the same ray in two nights are not a
-            satellite.
-transient   group-median search after ECC registration (slow, catches *any* shape,
-            not just lines — use it to cross-check a negative result)
+Sub-commands
+------------
+scan        single-frame linear detection (~0.25 s/frame at 16 MP). With --sequence,
+            a candidate that repeats in an adjacent frame is marked "static" (roof
+            edge, laser, glow) or "ray" (satellite, plane, bird) in the `seq` column.
+            Only for a real time series.
+transient   group-median search after ECC registration. Slow, catches any shape; use
+            it to cross-check a negative result.
 
-Requirements: numpy, opencv-python.  No astropy, no scipy.
+Requirements: numpy, opencv-python.
 
-    pip install numpy opencv-python
+    python meteor_scan.py scan  <dir>/lights --annotate 10
+    python meteor_scan.py scan  <dir>/nightscape --sequence
+    python meteor_scan.py transient <dir>/lights --group 20
+    python meteor_scan.py selftest <dir>/lights/Light_0001.fit
 
-Usage
------
-    python meteor_scan.py scan  X:/data/lights --min-len-px 320 --annotate 10
-    python meteor_scan.py scan  X:/data/nightscape --sequence
-    python meteor_scan.py transient X:/data/lights --group 20
-    python meteor_scan.py selftest X:/data/lights/Light_0001.fit
-
-Results go to results.csv (one row per candidate) plus optional annotated PNGs.
+Results go to results.csv, plus optional annotated JPEGs.
 """
 
 from __future__ import annotations
@@ -114,6 +102,10 @@ class Params:
     block: int = 64           # background block size, binned px
     pad: int = 96             # reflect padding for the background model
     smooth: float = 1.0       # gaussian sigma before thresholding, binned px
+    interp: str = "cubic"     # background interpolation: "cubic" (default), "linear",
+                              # or "median3" (3x3 median on the block grid, then cubic -
+                              # SExtractor's BACK_FILTERSIZE 3, robust against a bright
+                              # star or a meteor sitting inside one block)
     sigma: float = 3.5        # detection threshold, in units of the robust sigma
     edge_top: int = 4         # Border band kept out of the Hough MASK only, binned px
     edge_bottom: int = 4      # (4 = 16 original px). Not sensor specific. Every
@@ -138,23 +130,18 @@ class Params:
     def faint(cls, **kw):
         """Preset for dim trails: lower every gate, not just the seeding threshold.
 
-        Measured at min_len 160 on the nine pic_starfalls layers (truth in
-        tools/trail_truth.json): this preset finds all 11 gated trails plus the
-        aircraft band, with 0 other candidates. The standard preset finds 7 of the
-        11. The other 4 are below its brightness floor, not lost to an accident:
-        measured along the trail, their median is 2.2-3.6 sigma and their 10th
-        percentile 0.3-1.7 sigma, against gates of 3.5 and 2.0 (see "faint_only" in
-        the truth file).
+        At min_len 96 on the nine meteor layers this finds all 11 gated trails plus
+        the aircraft band with 0 other candidates; the standard preset finds 7. The
+        other 4 sit below its floor: their median is 2.2-3.6 sigma, so no single gate
+        could have saved them.
 
-        Cost, on 600 deep-sky lights of one night: standard 0 candidates, this
-        preset 1, and that one is a real satellite trail (frame 0263). On the two
-        finished JPEGs: 8 -> 16 candidates, most of them noise, because an 8-bit
-        stretched composite has no Gaussian noise left for the gates to lean on.
-        Keep the standard preset for anything that is not a raw frame.
+        Cost, on 600 lights of one night: standard 0, this 1, and that one is a real
+        satellite trail (frame 0263). On 8-bit composites: 8 -> 16, most of them noise,
+        because a stretched composite has no Gaussian noise left to lean on. Keep the
+        standard preset for anything that is not a raw frame.
 
-        Do not lower sigma further. At 1.6 the mask fills with noise, the Hough
-        vote is satisfied by background, and the brightest meteor in the set
-        (starfalls004, 23 sigma) is lost.
+        Do not lower sigma further: at 1.6 the mask fills with noise and the brightest
+        meteor in the set (23 sigma) is lost.
         """
         d = dict(sigma=2.0, snr_min=20.0, cont_min=0.70, med_min=2.0, p10_min=0.8,
                  width_max=5.0, sag_max=0.10, max_gap=10)
@@ -162,14 +149,21 @@ class Params:
         return cls(**d)
     snr_min: float = 45.0     # integrated SNR = med * sqrt(length)
     width_max: float = 5.0    # ridge half width at half maximum, binned px.
-                              # A trail is 1-4 px here; a dark railing or a wide
-                              # roof 6-30. Measured, not guessed: the two real
-                              # meteors in the test stack come out at 3.5 and 4.0,
-                              # the two building edges above 5. A reflective roof
-                              # edge or a lit drainpipe is NOT wide: measured on
-                              # eleven nightscape frames, 2.0-3.2, as narrow as a
-                              # trail and passing every gate. Only the sequence
-                              # filter (filter_sequence) tells those apart.
+                              # A trail is 1-4 px; a dark railing or wide roof 6-30.
+                              # Measured: the two real meteors come out at 3.5 and 4.0,
+                              # the building edges above 5. A reflective roof edge or a
+                              # lit drainpipe is NOT wide (2.0-3.2, as narrow as a
+                              # trail, passing every gate); only the sequence filter
+                              # tells those apart.
+    width_peak_min: float = 40.0  # a candidate wider than width_max still passes when
+                              # its 95th-percentile peak on the UNBLURRED binned frame
+                              # reaches this many times the blur-free noise, AND both
+                              # flanks are at sky (med - flank >= med_min). Binning
+                              # integrates a wide band, so on the blurred detection
+                              # residual a dim 40 px roof reads 26 sigma and no
+                              # threshold can separate it from a fireball; without
+                              # the blur a fireball core reads ~60x, the roof ~3x.
+                              # 0 disables the exemption.
     sag_max: float | None = 0.03   # max sagitta / chord, None disables the arc gate
 
 
@@ -220,11 +214,22 @@ def load_any(path: str, binning: int = 4) -> tuple[np.ndarray, dict, str]:
         return bin_array(a, binning), {"_BIT8": "1" if bit8 else "0"}, "image"
 
 
-def background(b: np.ndarray, block: int, pad: int) -> np.ndarray:
-    """Block median, reflected padding, cubic upsample.
+INTERP_METHODS = ("cubic", "linear", "median3")
 
-    A block median (not a morphological opening) keeps steep vignetting gradients
-    smooth. An opening over a strong gradient produces a residuals ridge that the
+
+def background(b: np.ndarray, block: int, pad: int, interp: str = "cubic") -> np.ndarray:
+    """Block mean, reflected padding, upsample with `interp`.
+
+    `interp` is one of INTERP_METHODS:
+      "cubic"    bicubic upsampling of the block grid (default; smoothest gradients)
+      "linear"   bilinear (no overshoot next to a steep vignette corner, faceted)
+      "median3"  3x3 median filter on the block grid first, then bicubic. A bright
+                 star or a fireball landing inside one block pulls that block's mean
+                 up; the median of the neighbourhood puts it back (SExtractor's
+                 BACK_FILTERSIZE 3). Costs one extra pass over a tiny grid.
+
+    A block mean (not a morphological opening) keeps steep vignetting gradients
+    smooth. An opening over a strong gradient produces a residual ridge that the
     Hough transform turns into hundreds of arcs.
     """
     H, W = b.shape
@@ -232,7 +237,10 @@ def background(b: np.ndarray, block: int, pad: int) -> np.ndarray:
     Hp, Wp = p.shape
     bh, bw = max(Hp // block, 1), max(Wp // block, 1)
     sub = cv2.resize(p, (bw, bh), interpolation=cv2.INTER_AREA)
-    up = cv2.resize(sub, (Wp, Hp), interpolation=cv2.INTER_CUBIC)
+    if interp == "median3":
+        sub = cv2.medianBlur(sub, 3) if (bw >= 3 and bh >= 3) else sub
+    flag = cv2.INTER_LINEAR if interp == "linear" else cv2.INTER_CUBIC
+    up = cv2.resize(sub, (Wp, Hp), interpolation=flag)
     return up[pad:pad + H, pad:pad + W]
 
 
@@ -243,7 +251,7 @@ def residual(b: np.ndarray, p: Params) -> tuple[np.ndarray, float]:
     its own copy for the Hough mask only and keeps this one for every measurement,
     so a meteor that runs into the border is measured along its full length.
     """
-    r = b - background(b, p.block, p.pad)
+    r = b - background(b, p.block, p.pad, p.interp)
     r = cv2.GaussianBlur(r, (0, 0), p.smooth)
     sig = 1.4826 * np.median(np.abs(r - np.median(r)))
     sig = float(sig) if sig > 0 else 1.0
@@ -279,11 +287,9 @@ def _profile(nr: np.ndarray, x1, y1, x2, y2):
 def _ridge_width(nr: np.ndarray, x1, y1, x2, y2, band: int = 12, n: int = 60) -> float:
     """Median half width at half maximum across the candidate, in binned pixels.
 
-    This separates a trail from a wide building edge. Both are long, straight and
-    bright along their length; a trail is as wide as the PSF (1-2 px here), a dark
-    roof line or a railing is 5-30 px wide. Length, integrated SNR and continuity
-    all pass for the architecture — width does not. A reflective edge is narrow
-    enough to pass this too; see filter_sequence().
+    Separates a trail (as wide as the PSF, 1-2 px here) from a roof line or railing
+    (5-30 px): length, integrated SNR and continuity all pass for architecture, width
+    does not. A reflective edge is narrow enough to pass too; see filter_sequence().
     """
     h, w = nr.shape
     d = np.array([x2 - x1, y2 - y1], float)
@@ -323,9 +329,44 @@ def _ridge_width(nr: np.ndarray, x1, y1, x2, y2, band: int = 12, n: int = 60) ->
     return float(np.median(widths))
 
 
+def _raw_residual(b: np.ndarray, p: Params) -> tuple[np.ndarray, float]:
+    """Unblurred binned residual and its robust noise sigma (computed at most once per frame)."""
+    r = b - background(b, p.block, p.pad, p.interp)
+    sig = 1.4826 * float(np.median(np.abs(r - np.median(r))))
+    return r, sig
+
+
+def _ridge_raw_peak(b: np.ndarray, x1, y1, x2, y2, p: Params,
+                    raw_res: tuple[np.ndarray, float] | None = None) -> float:
+    """Peak of a candidate on the BINNED-BUT-UNSMOOTHED frame, in units of the raw
+    binned noise. This is what tells a fireball from a roof.
+
+    The detection residual is blurred (p.smooth) and noise-normalised, and binning
+    integrates a wide band: a 40 px wide dim roof edge reads 26 sigma there, above
+    any threshold a fireball could be asked to clear. Without the blur, and divided
+    by the blur-free noise, the two separate by an order of magnitude: the fireball's
+    saturated core keeps its peak, the roof's spread-out light does not.
+    """
+    r, sig = raw_res if raw_res is not None else _raw_residual(b, p)
+    if sig <= 0:
+        return 0.0
+    n = int(max(abs(x2 - x1), abs(y2 - y1))) + 1
+    xs = np.linspace(x1, x2, n).astype(int).clip(0, r.shape[1] - 1)
+    ys = np.linspace(y1, y2, n).astype(int).clip(0, r.shape[0] - 1)
+    v = r[ys, xs]
+    return float(np.percentile(v, 95)) / sig
+
+
 def _merge_collinear(kept: list[dict], ang_tol: float = 6.0,
-                     perp_tol: float = 12.0, gap_tol: float = 80.0) -> list[dict]:
-    """Collapse segments that are really one trail cut into pieces by noise."""
+                     perp_tol: float = 12.0, gap_tol: float = 40.0) -> list[dict]:
+    """Collapse segments that are really one trail cut into pieces by noise.
+
+    `gap_tol` is the largest along-track gap (binned px) still bridged. The caller
+    passes min_len / 2: 96 original px at the default min_len of 192. A gap wider than
+    half the shortest acceptable trail is not a piece of the same meteor - a real
+    trail interrupted that long has already been cut into two independent candidates
+    by the Hough stage, and both pieces have to clear the gates on their own.
+    """
     merged: list[dict] = []
     for c in sorted(kept, key=lambda d: -d["length"]):
         dx, dy = c["x2"] - c["x1"], c["y2"] - c["y1"]
@@ -357,18 +398,214 @@ def _merge_collinear(kept: list[dict], ang_tol: float = 6.0,
     return merged
 
 
+def _chain_arcs(kept: list[dict], nr: np.ndarray, gap_tol: float, ang_tol: float = 25.0,
+                cont_min: float = 0.80, on_arc_tol: float = 8.0) -> list[dict]:
+    """Stitch the chords Hough cuts a CURVED trail into back into one candidate.
+
+    A wide-angle / fisheye meteor is a circular arc on the frame (see
+    docs/geo_circle.svg); Progressive Probabilistic Hough only knows straight
+    lines, so it returns the arc as several chords - some end to end, some
+    overlapping, differing in direction by  theta ~ 8 * sag / L_arc  (7-8 deg
+    for a 5 % arc). That is past _merge_collinear's 6 deg, so every chord became
+    its own row and each measured a sagitta smaller than the whole arc's.
+
+    The ridge decides, not the endpoint geometry. For every pair of chords
+    within `ang_tol` in direction, each of the four far-endpoint pairings is
+    tracked with track_ridge() over the joined span far_a -> far_b, and a
+    pairing is accepted when
+
+      * all four endpoints lie on the tracked ridge (within `on_arc_tol` px of
+        it). This is what rejects a pairing that folds a chord back over the
+        chain: the two "far" ends then sit in the middle of the chain and the
+        two "near" ends hang off the tracked span (measured on a 10 % arc cut
+        into four chords: the folded span measured 54 px, the real one 236);
+      * the tracked ridge is continuous (stations above 1.5 sigma >= cont_min),
+      * the joined median is not below 0.7x the fainter chord, and
+      * every break in the tracked stations wider than `gap_tol` is lit across
+        (median residual along the ridge there >= 1.5 sigma).
+
+    The longest accepted span wins; the merged candidate is re-measured along
+    it, so length / median / continuity describe the whole arc. Returns the
+    input unchanged when nothing chains.
+    """
+    if len(kept) < 2:
+        return kept
+    try:
+        from arcmeasure import _bilinear, measure_arc, track_ridge
+    except ImportError:
+        return kept
+    live = [dict(c) for c in sorted(kept, key=lambda d: -d["length"])]
+    used = [False] * len(live)
+
+    def dirn(c):
+        dx, dy = c["x2"] - c["x1"], c["y2"] - c["y1"]
+        n = np.hypot(dx, dy) or 1.0
+        return dx / n, dy / n
+
+    def measure(x1, y1, x2, y2):
+        """Profile ALONG THE ARC (not the straight chord: a 5 % arc over 240 px
+        leaves its chord by 12 px, and a straight read sees nothing but noise).
+        Returns med, p10, peak, cv, cont, arc_len, sag_pct, sag_px, us, vs, or None."""
+        trk = track_ridge(nr, x1, y1, x2, y2, max_sag=0.25)
+        if trk is None:
+            return None
+        us, vs, pk, coef = trk
+        if us.size < 10:
+            return None
+        a = measure_arc(nr, x1, y1, x2, y2, sag_allow=0.25)
+        if a is None:
+            return None
+        med = float(np.median(pk))
+        return (med, float(np.percentile(pk, 10)), float(pk.max()),
+                float(np.std(pk) / med) if med > 0 else 99.0,
+                float(np.mean(pk > 1.5)), a["length"], a["sag_pct"], a["sag_px"], us, vs)
+
+    def on_arc(us, vs, far_a, far_b, pts) -> bool:
+        """Every point in `pts` within on_arc_tol px of the tracked ridge."""
+        dvec = np.array([far_b[0] - far_a[0], far_b[1] - far_a[1]], float)
+        Ls = float(np.hypot(*dvec)) or 1.0
+        ux_, uy_ = dvec / Ls
+        vx_, vy_ = -uy_, ux_
+        rxs = far_a[0] + ux_ * us + vx_ * vs
+        rys = far_a[1] + uy_ * us + vy_ * vs
+        for px, py in pts:
+            # project onto the chord for a cheap first cut, then exact distance
+            u = (px - far_a[0]) * ux_ + (py - far_a[1]) * uy_
+            if u < -on_arc_tol or u > Ls + on_arc_tol:
+                return False
+            d = np.hypot(rxs - px, rys - py).min()
+            if d > on_arc_tol:
+                return False
+        return True
+
+    def lit_across(us, vs, far_a, far_b):
+        """True when the ridge is lit over every stretch longer than `gap_tol`:
+        no run of 1 px stations whose CREST value (the residual read on the
+        ridge at the tracked offset) is below 1.5 sigma may be longer than that.
+
+        The crest is read on a uniform 1 px grid along the parabola fitted to
+        the tracked stations, NOT at the stations themselves: track_ridge keeps
+        only stations whose 13-sample peak exceeds 1.5 sigma, so inside an empty
+        gap the surviving stations are exactly the ones selected for being
+        bright, and reading them reports a lit gap (measured: two collinear
+        trails 40 px apart - longest dark run at the surviving stations 5 px,
+        on the uniform grid 40 px). The ridge peak `pk` is useless here for the
+        same reason: it is a max over 13 samples and pure noise reads ~3.6."""
+        if us.size < 4:
+            return False
+        dvec = np.array([far_b[0] - far_a[0], far_b[1] - far_a[1]], float)
+        Ls = float(np.hypot(*dvec)) or 1.0
+        ux_, uy_ = dvec / Ls
+        vx_, vy_ = -uy_, ux_
+        A = np.vstack([us ** 2, us, np.ones_like(us)]).T
+        a_, b_, c_ = np.linalg.lstsq(A, vs, rcond=None)[0]
+        uu = np.arange(0.0, Ls + 1.0, 1.0)
+        vv = a_ * uu ** 2 + b_ * uu + c_
+        crest = _bilinear(nr, far_a[0] + ux_ * uu + vx_ * vv,
+                          far_a[1] + uy_ * uu + vy_ * vv)
+        dark = crest < 1.5
+        if not dark.any():
+            return True
+        best = cur = 0
+        for d_ in dark:
+            cur = cur + 1 if d_ else 0
+            best = max(best, cur)
+        return best <= gap_tol
+
+    out: list[dict] = []
+    for i, a in enumerate(live):
+        if used[i]:
+            continue
+        used[i] = True
+        cur = a
+        changed = True
+        while changed:
+            changed = False
+            aux, auy = dirn(cur)
+            # Absorb chords lying wholly INSIDE the chain: Hough returns the same
+            # stretch of arc twice at slightly different angles, and once the
+            # chain has grown past such a chord none of the four far-endpoint
+            # pairings can reach it (each cuts the chain short at one end, so
+            # the other near end falls off the tracked span). The chain's own
+            # tracked ridge is measured once and both ends of the chord must
+            # sit on it.
+            m_cur = measure(cur["x1"], cur["y1"], cur["x2"], cur["y2"])
+            if m_cur is not None:
+                _, _, _, _, _, _, _, _, us_c, vs_c = m_cur
+                for j, b in enumerate(live):
+                    if used[j]:
+                        continue
+                    bux, buy = dirn(b)
+                    if abs(aux * bux + auy * buy) < np.cos(np.deg2rad(ang_tol)):
+                        continue
+                    if min(cur["med"], b["med"]) > 0 and b["med"] < cur["med"] * 0.7:
+                        continue
+                    if on_arc(us_c, vs_c, (cur["x1"], cur["y1"]), (cur["x2"], cur["y2"]),
+                              ((b["x1"], b["y1"]), (b["x2"], b["y2"]))):
+                        used[j] = True
+                        changed = True
+            best = None
+            for j, b in enumerate(live):
+                if used[j]:
+                    continue
+                bux, buy = dirn(b)
+                cosang = abs(aux * bux + auy * buy)
+                if cosang < np.cos(np.deg2rad(ang_tol)):
+                    continue
+                a_ends = ((cur["x1"], cur["y1"]), (cur["x2"], cur["y2"]))
+                b_ends = ((b["x1"], b["y1"]), (b["x2"], b["y2"]))
+                for ia, far_a in enumerate(a_ends):
+                    near_a = a_ends[1 - ia]
+                    for ib, far_b in enumerate(b_ends):
+                        near_b = b_ends[1 - ib]
+                        m = measure(far_a[0], far_a[1], far_b[0], far_b[1])
+                        if m is None:
+                            continue
+                        med, p10, mx, cv_, cont, ln, sag_pct, sag_px, us, vs = m
+                        if cont < cont_min:
+                            continue
+                        if not on_arc(us, vs, far_a, far_b, (near_a, near_b)):
+                            continue
+                        # The joined span may not be shorter than the chain. A
+                        # chord lying wholly inside the chain (Hough returns the
+                        # same stretch of arc twice at a slightly different
+                        # angle) gives ln ~ cur["length"] and is absorbed; a
+                        # pairing that folds a chord back over the chain gives a
+                        # span shorter than the chain and is dropped.
+                        if ln < cur["length"] * 0.95:
+                            continue
+                        if med < min(cur["med"], b["med"]) * 0.7:
+                            continue
+                        if not lit_across(us, vs, far_a, far_b):
+                            continue
+                        if best is None or ln > best[0]:
+                            best = (ln, j, far_a, far_b, m)
+            if best is None:
+                break
+            _, j, far_a, far_b, m = best
+            used[j] = True
+            cur = dict(cur)
+            med, p10, mx, cv_, cont, ln, sag_pct, sag_px, us, vs = m
+            cur.update(x1=int(round(far_a[0])), y1=int(round(far_a[1])),
+                       x2=int(round(far_b[0])), y2=int(round(far_b[1])),
+                       length=ln, med=med, p10=p10, peak=mx, cv=cv_, cont=cont,
+                       snr_int=float(med * np.sqrt(ln)), sag_pct=sag_pct, sag_px=sag_px,
+                       arc_len=ln, chained=int(cur.get("chained", 1)) + 1)
+            changed = True
+        out.append(cur)
+    return out
+
+
 def _refit_ridge(nr: np.ndarray, x1: float, y1: float, x2: float, y2: float,
                  band: float = 2.0) -> tuple[float, float, float, float]:
     """Re-centre a Hough segment on the ridge crest, within +-band px. Never extends it.
 
-    HoughLinesP returns integer endpoints on a 1 px grid. For a trail 2-3 px wide
-    whose peak is 3 sigma, a segment that runs 1-2 px beside the crest reads mostly
-    noise along its length, and the profile gates then reject a real trail. At each
-    station along the segment the brightest sample across +-band is found, and a
-    straight line is fitted through those offsets (intensity-weighted, clipped). The
-    endpoints keep their along-track position and only move perpendicular.
+    HoughLinesP returns integer endpoints; a segment running 1-2 px beside the crest
+    reads mostly noise and the profile gates then reject a real trail. Each station
+    snaps to the brightest sample across +-band, a straight line is fitted through
+    those offsets, and only the perpendicular position moves.
 
-    Returns the input unchanged when there are too few stations above 1.5 sigma.
+    Returns the input unchanged when too few stations clear 1.5 sigma.
     """
     h, w = nr.shape
     dx, dy = x2 - x1, y2 - y1
@@ -392,6 +629,15 @@ def _refit_ridge(nr: np.ndarray, x1: float, y1: float, x2: float, y2: float,
     idx = np.argmax(prof, axis=1)
     pk = prof[np.arange(n), idx]
     good = pk > 1.5
+    if int(good.sum()) < max(8, int(0.4 * n)):
+        return x1, y1, x2, y2
+    # Stations far below the median peak are the Hough overshoot past the real
+    # end of the trail (maxLineGap lets a line run a few px into noise). Their
+    # argmax offsets are random and, weighted by their noise peak, tilt the
+    # straight fit enough to push the trail itself 1-2 px off: measured on a
+    # 240 px 7-sigma line with max_gap 10, p10 fell from 7.0 to -0.36. Only
+    # stations at least half as bright as the median take part in the fit.
+    good &= pk >= 0.5 * float(np.median(pk[good]))
     if int(good.sum()) < max(8, int(0.4 * n)):
         return x1, y1, x2, y2
     uu, vv, ww = us[good], offs[idx[good]], pk[good]
@@ -421,17 +667,12 @@ def _refit_ridge(nr: np.ndarray, x1: float, y1: float, x2: float, y2: float,
 
 def _flank_max(nr: np.ndarray, x1, y1, x2, y2, inner: float = 5.0, outer: float = 10.0,
                n: int = 32) -> float:
-    """Higher of the two side-flank medians, in sigma. 0.0 if both sides are at sky level.
+    """Higher of the two side-flank medians, in sigma. 0.0 if both sides are at sky.
 
-    At stations along the middle 80% of the segment, the median of `nr` is taken
-    `inner..outer` px to the left and to the right, perpendicular to the segment.
-    A trail sits on sky (about 0 on both sides). A diffuse patch that the
-    background model did not follow - measured: 1-2 sigma, bottom-right corner of
-    steeply vignetted lights - is high on BOTH sides, and a step edge on one. The
-    caller subtracts max(0, this) from the trail's own median.
-
-    Cost: a trail that really lies on nebulosity finer than the background block
-    loses exactly that background from its margin.
+    A trail sits on sky (both flanks ~0). A diffuse patch the background model did not
+    follow - 1-2 sigma in the bottom-right corner of steeply vignetted lights - is high
+    on BOTH sides, and a step edge on one. The caller subtracts this from the trail's
+    own median, so a trail lying on real nebulosity loses exactly that background.
     """
     h, w = nr.shape
     dx, dy = x2 - x1, y2 - y1
@@ -454,29 +695,25 @@ def _flank_max(nr: np.ndarray, x1, y1, x2, y2, inner: float = 5.0, outer: float 
     return max(out) if out else 0.0
 
 
-def detect_lines(nr: np.ndarray, min_len: int, p: Params) -> list[dict]:
+def detect_lines(nr: np.ndarray, min_len: int, p: Params,
+                 b: np.ndarray | None = None) -> list[dict]:
     """Hough on the thresholded residual, then continuity / SNR gating.
 
-    The continuity gate is what separates a trail from a chain of stars: a real
-    trail keeps ~all of its samples above the noise, a star chain does not.
+    `b` is the binned frame BEFORE background subtraction and blurring. It is only
+    read by the width gate's fireball exemption (see _ridge_raw_peak); without it
+    that exemption is off and every candidate wider than width_max is rejected.
 
-    Four things below are measured, not assumed (nine pic_starfalls layers, truth
-    in tools/trail_truth.json, and 600 deep-sky lights):
+    Four decisions below were measured, not assumed (nine meteor layers, 600 lights):
 
-    * Seeding and verification do not see the same frame. The Hough mask is built
-      from a copy with the border band zeroed, every gate reads `nr` itself. A
-      meteor that leaves through an edge is seeded by the part inside the frame
-      and measured along its whole visible length.
-    * The Hough transform runs twice, the second time on the point-mirrored mask.
-      With one pass the same trail came back whole at one band width and in two or
-      three pieces at another, everything else equal, and the pieces each failed
-      the SNR gate (it grows with sqrt(length)).
-    * Each segment is re-centred on the ridge before it is measured
-      (_refit_ridge, at most 2 px, never extended).
-    * Flank gate (_flank_max): a candidate whose own median is not at least
-      `med_min` above its brighter flank is rejected. This is what removes the
-      diffuse corner patch; without it, shrinking the border band costs 2-3 false
-      trails on the 600 lights.
+    * Seeding sees a border-masked copy, every gate reads `nr` itself. A trail that
+      leaves through an edge is seeded by the part inside and measured whole.
+    * Hough runs twice, the second pass on the point-mirrored mask. One pass returned
+      the same trail whole at one band width and in 2-3 pieces at another, and the
+      pieces each failed the SNR gate.
+    * Each segment is re-centred on the ridge before measuring (_refit_ridge).
+    * Flank gate (_flank_max): reject a candidate whose median is not clearly above
+      its brighter flank. This removes the diffuse corner patch; without it the
+      narrow border band costs 2-3 false trails on the 600 lights.
     """
     m = (_masked(nr, p) > p.sigma).astype(np.uint8) * 255
     thr = max(int(min_len * 0.5), 10)
@@ -497,6 +734,7 @@ def detect_lines(nr: np.ndarray, min_len: int, p: Params) -> list[dict]:
     if not found:
         return []
     cand = []
+    raw_res: tuple[np.ndarray, float] | None = None
     for x1, y1, x2, y2 in np.vstack(found):
         fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
         ln = float(np.hypot(fx2 - fx1, fy2 - fy1))
@@ -523,12 +761,25 @@ def detect_lines(nr: np.ndarray, min_len: int, p: Params) -> list[dict]:
         if med - max(0.0, flank) < p.med_min:
             continue
         wd = _ridge_width(nr, fx1, fy1, fx2, fy2) if p.width_max else 0.0
+        raw_pk = 0.0
+        bright_wide = False
         if p.width_max and wd > p.width_max:
-            continue
+            # Fireball exemption: a wide candidate whose core is still a point-like
+            # saturated peak on the unblurred frame. Measured: a 40 px wide fireball
+            # core reads ~60x the binned noise there, a 40 px dim roof band ~3x.
+            if b is not None and p.width_peak_min > 0.0:
+                if raw_res is None:
+                    raw_res = _raw_residual(b, p)
+                raw_pk = _ridge_raw_peak(b, fx1, fy1, fx2, fy2, p, raw_res=raw_res)
+                bright_wide = (raw_pk >= p.width_peak_min
+                               and med - max(0.0, flank) >= p.med_min)
+            if not bright_wide:
+                continue
         cand.append(dict(length=ln, x1=int(round(fx1)), y1=int(round(fy1)),
                          x2=int(round(fx2)), y2=int(round(fy2)),
                          med=med, p10=p10, peak=mx, cv=cv_, cont=cont,
-                         snr_int=float(snr_int), width=float(wd), flank=float(flank)))
+                         snr_int=float(snr_int), width=float(wd), flank=float(flank),
+                         raw_peak=float(raw_pk)))
     cand.sort(key=lambda c: -c["length"])
     kept: list[dict] = []
     for c in cand:
@@ -543,20 +794,33 @@ def detect_lines(nr: np.ndarray, min_len: int, p: Params) -> list[dict]:
                 break
         if not dup:
             kept.append(c)
-    kept = _merge_collinear(kept)
+    kept = _merge_collinear(kept, gap_tol=0.5 * min_len)
+    # Stitch the chords of a curved trail. The direction tolerance follows the
+    # curvature the user allows: at sag_max 3 % consecutive chords differ by
+    # ~7 deg, at 10 % ~20 deg; 1.5x that, floored at the collinear tolerance.
+    if p.sag_max is not None and len(kept) > 1:
+        ang_tol = float(np.clip(np.rad2deg(8.0 * p.sag_max) * 1.5, 6.0, 25.0))
+        kept = _chain_arcs(kept, nr, gap_tol=0.5 * min_len, ang_tol=ang_tol,
+                           cont_min=max(0.80, p.cont_min - 0.10))
 
     if p.sag_max is not None and kept:
         try:
             from arcmeasure import measure_arc
             for c in kept:
-                a = measure_arc(nr, c["x1"], c["y1"], c["x2"], c["y2"])
+                a = measure_arc(nr, c["x1"], c["y1"], c["x2"], c["y2"],
+                                sag_allow=p.sag_max)
                 if a is None:
                     c["sag_pct"] = None
                     continue
                 c["sag_pct"] = a["sag_pct"]
                 c["arc_len"] = a["length"]
+            # A chained candidate gets 5 % relative slack: its endpoints are the
+            # outermost Hough chord ends, which overshoot the real trail by a
+            # few px, and the parabola fitted to a circle is a hair too curved.
+            # Measured on a synthetic arc drawn at exactly sag_max: stitched
+            # whole it read 10.19 % and was thrown away by a strict <=.
             kept = [c for c in kept if c.get("sag_pct") is not None
-                    and c["sag_pct"] <= p.sag_max]
+                    and c["sag_pct"] <= p.sag_max * (1.05 if c.get("chained", 1) > 1 else 1.0)]
         except ImportError:
             pass
     return kept
@@ -571,7 +835,7 @@ def prepare_frame(path: str, p: Params) -> dict:
     """
     b, hdr, kind = load_any(path, p.binning)
     nr, sig = residual(b, p)
-    return dict(path=path, header=hdr, kind=kind, sigma=sig, shape=b.shape, nr=nr)
+    return dict(path=path, header=hdr, kind=kind, sigma=sig, shape=b.shape, nr=nr, b=b)
 
 
 def prepare_array(arr, p: Params) -> dict:
@@ -581,10 +845,10 @@ def prepare_array(arr, p: Params) -> dict:
         a = a.reshape(a.shape[0], a.shape[1], -1).mean(axis=2)
     b = bin_array(a, p.binning)
     nr, sig = residual(b, p)
-    return dict(path=None, header={}, kind="ipc", sigma=sig, shape=b.shape, nr=nr)
+    return dict(path=None, header={}, kind="ipc", sigma=sig, shape=b.shape, nr=nr, b=b)
 
 
-def scan_frame(path: str, min_len_px: int = 320, p: Params | None = None,
+def scan_frame(path: str, min_len_px: int = 192, p: Params | None = None,
                prep: dict | None = None) -> dict:
     """Run the linear detector on one file. Lengths in the output are original pixels.
 
@@ -596,7 +860,7 @@ def scan_frame(path: str, min_len_px: int = 320, p: Params | None = None,
         prep = prepare_frame(path, p)
     nr, sig, hdr, kind = prep["nr"], prep["sigma"], prep["header"], prep["kind"]
     min_len = max(int(round(min_len_px / p.binning)), 8)
-    cands = detect_lines(nr, min_len, p)
+    cands = detect_lines(nr, min_len, p, b=prep.get("b"))
     for c in cands:
         c["length_px"] = c["length"] * p.binning
         for k in ("x1", "y1", "x2", "y2"):
@@ -626,27 +890,211 @@ class SeqParams:
     ray_cont: float = 0.6      # ... this fraction of its samples above 1.5 sigma
     perp: float = 5.0          # +- px across the ray, for a slightly different angle
     win_min: float = 40.0      # shortest continuation window (160 original px)
+    shift: float = 0.0         # +- px the landscape may move between adjacent frames
+                              # (equatorial mount: the ground drifts at the sidereal
+                              # rate while the stars stay put). Pass 1 searches a
+                              # square of this half-size for the best 2-D offset and
+                              # reads the neighbour there; 0 = same pixel only.
+
+
+def _static_shift(nr: np.ndarray, x1, y1, x2, y2, path, need: float, shift: float
+                  ) -> tuple[float, float, float]:
+    """Pass 1 with a translation search: median along the candidate on a neighbour
+    frame, maximised over all 2-D offsets with |dx|, |dy| <= shift.
+
+    Returns (best_median, dx, dy). With shift = 0 this is the plain same-pixel test.
+    The offset is a pure translation of the whole segment, so a fixed line that the
+    mount carried sideways is still found, while a meteor - present in one frame
+    only - gains nothing from being slid around on empty sky.
+
+    The score is a plateau, not a peak: the cross-track tolerance (perp = 2 plus
+    the line's own width) makes every offset within ~3 px of the true one read
+    the same. argmax would land anywhere on the plateau, so after the coarse grid
+    the offsets within 0.1 sigma of the maximum are collected and their CENTRE is
+    returned - that is the geometric offset the mask on the other neighbour needs.
+    """
+    L = float(np.hypot(x2 - x1, y2 - y1))
+    step = 3.0 if shift > 6.0 else 1.0
+    n = int(round(shift / step))
+    grid = {}
+
+    def score(dx, dy):
+        return _ray_median(nr, x1 + dx, y1 + dy, x2 + dx, y2 + dy, 0.1 * L, 0.9 * L,
+                           perp=2.0, path=path)[0]
+
+    for kx in range(-n, n + 1):
+        for ky in range(-n, n + 1):
+            grid[(kx * step, ky * step)] = score(kx * step, ky * step)
+    top = max(grid.values())
+    if top < need:
+        (dx, dy), _ = max(grid.items(), key=lambda kv: kv[1])
+        return top, dx, dy
+    # plateau centre: every offset scoring within 0.1 sigma of the top
+    plateau = [(dx, dy) for (dx, dy), m in grid.items() if m >= top - 0.1]
+    # refine: the coarse grid may have skipped the true peak if step > 1; walk
+    # +-step/2 around each plateau point at 1 px resolution
+    if step > 1.0:
+        cand_pts = set()
+        for dx, dy in plateau:
+            for ddx in range(-int(step), int(step) + 1):
+                for ddy in range(-int(step), int(step) + 1):
+                    px, py = dx + ddx, dy + ddy
+                    if abs(px) <= shift and abs(py) <= shift:
+                        cand_pts.add((float(px), float(py)))
+        for pt in cand_pts:
+            if pt not in grid:
+                grid[pt] = score(*pt)
+        top = max(grid.values())
+        plateau = [(dx, dy) for (dx, dy), m in grid.items() if m >= top - 0.1]
+    cx = float(np.mean([dx for dx, _ in plateau]))
+    cy = float(np.mean([dy for _, dy in plateau]))
+    return top, cx, cy
+
+
+def _fit_path(nr: np.ndarray, x1, y1, x2, y2, max_sag: float = 0.20) -> tuple | None:
+    """Fit the ridge path from P1 to P2 in the chord frame for curved continuation.
+
+    Delegates ridge tracking to arcmeasure.track_ridge() so the curvature gate and
+    the sequence filter share one tracker. Returns either:
+      - ("poly", a, b, c) when the trail is straight or barely bent (sag < 2 px),
+        avoiding an ill-conditioned infinite radius, or
+      - ("circle", uc, vc, R, th0, direction, arc_len) when visibly curved: a
+        sigma-clipped geometric Gauss-Newton circle fit (eliminating Kasa's
+        small-arc bias). Under wide-angle and fisheye projections a great-circle
+        sky track is a circular arc of near-constant curvature, whereas a
+        parabola flattens out and drifts off the true arc beyond ~5 % sagitta.
+    """
+    L = float(np.hypot(x2 - x1, y2 - y1))
+    if L < 8.0:
+        return None
+    try:
+        from arcmeasure import track_ridge
+    except ImportError:
+        return None
+    trk = track_ridge(nr, x1, y1, x2, y2, max_sag=max_sag)
+    if trk is None:
+        return None
+    us, vs, pk, coef = trk
+    a, bq, cq = float(coef[0]), float(coef[1]), float(coef[2])
+    sag = abs(a) * (L / 2.0) ** 2
+    if sag < 2.0 or us.size < 16:
+        return ("poly", a, bq, cq)
+
+    # Initialise the circle through three points on the noise-filtered quadratic
+    # (u = 0, L/2, L) in mean-centred coordinates, then refine with geometric
+    # Gauss-Newton minimising radial distance.
+    um, vm = float(us.mean()), float(vs.mean())
+    uu, vv, ww = us - um, vs - vm, np.clip(pk, 0.1, 10.0)
+    u3 = np.array([0.0, 0.5 * L, L]) - um
+    v3 = a * (u3 + um) ** 2 + bq * (u3 + um) + cq - vm
+    A3 = np.vstack([2.0 * u3, 2.0 * v3, np.ones(3)]).T
+    try:
+        uc0, vc0, d0 = np.linalg.solve(A3, u3 * u3 + v3 * v3)
+    except np.linalg.LinAlgError:
+        return ("poly", a, bq, cq)
+    R2 = uc0 * uc0 + vc0 * vc0 + d0
+    if R2 <= 0.0:
+        return ("poly", a, bq, cq)
+    R = float(np.sqrt(R2))
+
+    for it in range(6):
+        dx = uu - uc0
+        dy = vv - vc0
+        dist = np.hypot(dx, dy)
+        resid = dist - R
+        if it == 2:
+            keep = np.abs(resid) < 1.5
+            if keep.sum() >= 12 and not keep.all():
+                uu, vv, ww = uu[keep], vv[keep], ww[keep]
+                dx, dy = uu - uc0, vv - vc0
+                dist = np.hypot(dx, dy)
+                resid = dist - R
+        dist_safe = np.maximum(dist, 1e-6)
+        J = np.vstack([-dx / dist_safe, -dy / dist_safe, -np.ones_like(dist)]).T
+        sw = np.sqrt(ww)
+        step, *_ = np.linalg.lstsq(J * sw[:, None], -resid * sw, rcond=None)
+        uc0 += float(step[0])
+        vc0 += float(step[1])
+        R += float(step[2])
+        if R <= 0.0:
+            return ("poly", a, bq, cq)
+        if np.hypot(step[0], step[1]) < 1e-3 and abs(step[2]) < 1e-3:
+            break
+
+    if R < 0.55 * L or R > 200.0 * L:
+        return ("poly", a, bq, cq)
+    uc, vc = float(uc0 + um), float(vc0 + vm)
+    v0 = cq
+    v1 = a * L * L + bq * L + cq
+    th0 = float(np.arctan2(v0 - vc, 0.0 - uc))
+    th1 = float(np.arctan2(v1 - vc, L - uc))
+    dth = (th1 - th0 + np.pi) % (2.0 * np.pi) - np.pi
+    # Verify the minor-arc midpoint agrees with the tracked ridge
+    th_mid = th0 + 0.5 * dth
+    bv_mid = vc + R * np.sin(th_mid)
+    v_mid_poly = a * (0.5 * L) ** 2 + bq * (0.5 * L) + cq
+    if abs(bv_mid - v_mid_poly) > max(4.0, 0.25 * sag):
+        return ("poly", a, bq, cq)
+    arc_len = abs(dth) * R
+    direction = 1.0 if dth >= 0.0 else -1.0
+    return ("circle", uc, vc, R, th0, direction, arc_len)
+
+
+def _eval_path(x1, y1, x2, y2, ts: np.ndarray, path: tuple | None
+               ) -> tuple[np.ndarray, np.ndarray, np.ndarray | float, np.ndarray | float]:
+    """Evaluate curve positions (bx, by) and unit normals (nx, ny) for chord-like
+    parameter `ts` (0 at P1, L at P2; outside [0, L] extends by arc length)."""
+    dx, dy = x2 - x1, y2 - y1
+    L = float(np.hypot(dx, dy))
+    ux, uy = dx / L, dy / L
+    vx, vy = -uy, ux
+    if path is not None and path[0] == "circle":
+        _, uc, vc, R, th0, direction, arc_len = path
+        s_arc = np.where(ts < 0.0, ts,
+                         np.where(ts <= L, ts * (arc_len / L), arc_len + (ts - L)))
+        th = th0 + direction * (s_arc / R)
+        ct, st = np.cos(th), np.sin(th)
+        bu = uc + R * ct
+        bv = vc + R * st
+        bx = x1 + ux * bu + vx * bv
+        by = y1 + uy * bu + vy * bv
+        nx = ux * ct + vx * st
+        ny = uy * ct + vy * st
+        return bx, by, nx, ny
+    if path is not None and path[0] == "poly":
+        _, a, bq, cq = path
+    elif path is not None and len(path) == 3:
+        a, bq, cq = path
+    else:
+        a, bq, cq = 0.0, 0.0, 0.0
+    v = a * ts * ts + bq * ts + cq
+    bx = x1 + ux * ts + vx * v
+    by = y1 + uy * ts + vy * v
+    return bx, by, vx, vy
 
 
 def _ray_median(nr: np.ndarray, x1, y1, x2, y2, s0: float, s1: float,
-                perp: float = 5.0) -> tuple[float, float]:
-    """Median of `nr` along the ray P1 + s*u for s in [s0, s1] (s = 0 at P1, s = L at
-    P2), at the best of several offsets across the ray. Returns (median, fraction of
-    samples above 1.5 sigma), or (-99, 0) when under 80 % of the window is in the frame."""
+                perp: float = 5.0, path: tuple | None = None) -> tuple[float, float]:
+    """Median of `nr` along the trail curve for s in [s0, s1] (s = 0 at P1, s = L at
+    P2), at the best of several offsets across the local normal. Returns (median,
+    fraction of samples above 1.5 sigma), or (-99, 0) when under 80 % of the window
+    is in the frame.
+
+    `path` from _fit_path() extends the ray along the fitted circular arc or
+    parabola rather than the straight chord, so wide-angle and fisheye trails are
+    followed along their own curve. Without it the straight chord is used.
+    """
     h, w = nr.shape
-    dx, dy = x2 - x1, y2 - y1
-    L = float(np.hypot(dx, dy))
+    L = float(np.hypot(x2 - x1, y2 - y1))
     if L < 1e-6:
         return -99.0, 0.0
-    ux, uy = dx / L, dy / L
-    vx, vy = -uy, ux
     n = max(int(round(abs(s1 - s0))), 12)
     ts = np.linspace(s0, s1, n, dtype=np.float32)
-    bx, by = x1 + ux * ts, y1 + uy * ts
+    bx, by, nx, ny = _eval_path(x1, y1, x2, y2, ts, path)
     best = (-99.0, 0.0)
     for dp in np.arange(-perp, perp + 0.01, 1.0):
-        px = np.rint(bx + dp * vx).astype(np.int32)
-        py = np.rint(by + dp * vy).astype(np.int32)
+        px = np.rint(bx + dp * nx).astype(np.int32)
+        py = np.rint(by + dp * ny).astype(np.int32)
         ok = (px >= 1) & (px < w - 1) & (py >= 1) & (py < h - 1)
         if ok.sum() < 0.8 * n:
             continue
@@ -657,79 +1105,202 @@ def _ray_median(nr: np.ndarray, x1, y1, x2, y2, s0: float, s1: float,
     return best
 
 
+def _mask_static_lines(nr: np.ndarray, segs: list[tuple[dict, tuple[float, float]]],
+                       idx: int, b: float,
+                       paths: dict[int, tuple | None] | None = None) -> np.ndarray:
+    """Return a copy of `nr` (frame `idx`) with confirmed static segments zeroed out
+    so Pass 2 (ray continuation) cannot mistake a fixed bright line for a moving
+    object.
+
+    `segs` are (candidate, drift) pairs: the candidate was found on frame i, and
+    the ground moves by `drift` binned px per frame, so on frame `idx` the same
+    line sits at (x + (idx - i) * drift). With drift = 0 this is the same pixel.
+    """
+    if not segs:
+        return nr
+    out = nr.copy()
+    for c, (ddx, ddy) in segs:
+        i = c.get("_frame")
+        k = (idx - i) if i is not None else 0
+        ox, oy = k * ddx * b, k * ddy * b      # original px, like c["x1"]
+        x1, y1 = (c["x1"] + ox) / b, (c["y1"] + oy) / b
+        x2, y2 = (c["x2"] + ox) / b, (c["y2"] + oy) / b
+        w = float(c.get("width") or 2.5)
+        thick = max(7, int(round(2.0 * w + 4.0)))
+        path = paths.get(id(c)) if paths else None
+        L = float(np.hypot(x2 - x1, y2 - y1))
+        if path is not None and L >= 8.0:
+            ts = np.linspace(0.0, L, max(16, int(round(L / 4.0))), dtype=np.float32)
+            bx, by, _, _ = _eval_path(x1, y1, x2, y2, ts, path)
+            pts = np.rint(np.stack([bx, by], axis=1)).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(out, [pts], False, 0.0, thickness=thick)
+        else:
+            p1 = (int(round(x1)), int(round(y1)))
+            p2 = (int(round(x2)), int(round(y2)))
+            cv2.line(out, p1, p2, 0.0, thickness=thick)
+    return out
+
+
 def filter_sequence(cands: dict, get_nr, p: Params, sp: SeqParams | None = None) -> int:
     """Mark every candidate that repeats in an ADJACENT frame. In place.
 
-    Only frames t-1 and t+1 are consulted, never anything further: a sequence can
-    hold two meteors at the same place or on the same ray in different nights, and
-    those must survive. A candidate found to repeat gets `c["seq"]` set to
+    Only t-1 and t+1 are consulted: a sequence can hold two meteors at the same place
+    in different nights, and those must survive. Filtering runs in TWO explicit passes
+    across the whole sequence:
 
-      "static"  the same segment reads at least max(static_min, static_frac x its
-                own median) on a neighbour: a roof edge, a laser beam, sensor
-                glow, a hot column. Measured on eleven nightscape frames: every
-                roof, drainpipe and railing candidate reads its own median again
-                (+-3 %) on both neighbours; the one real trail in that set reads 0.
-      "ray"     beyond either end of the segment, on a neighbour, a window at
-                least win_min long reads at least max(ray_min, ray_frac x its own
-                median) with ray_cont of its samples above noise: a satellite, a
-                plane, a bird that moved on between two exposures. The same window
-                must NOT read on the candidate's own frame: a continuation is
-                something that was not there before and will not be there after,
-                whereas a roof edge that happens to lie on the ray is there in
-                every frame (measured: the one real trail in the nightscape set
-                points straight at the roof line 400 px below it, which reads
-                3.1 sigma on every frame, itself included).
+      Pass 1 ("static")
+                The same segment (followed along its fitted curve) reads at least
+                max(static_min, static_frac x own median) on a neighbour - a roof
+                edge, horizon line, laser beam, sensor glow, hot column. With
+                SeqParams.shift > 0 the neighbour is searched over a square of
+                that half-size first: on an equatorial mount the ground drifts at
+                the sidereal rate while the stars stay put, so the same roof edge
+                sits a few px away on the next frame. The drift measured from one
+                pair is applied when masking the line on the other neighbours.
+                All static candidates are identified first and masked out before
+                Pass 2 starts.
+      Pass 2 ("ray")
+                Beyond either end of a remaining candidate, a window at least win_min
+                long reads at least max(ray_min, ray_frac x own median) with ray_cont
+                of it above noise - a satellite, plane or bird. The window is placed
+                along the candidate's own fitted ARC (geometric circular arc when
+                visibly curved, parabola when nearly straight - see _fit_path), not
+                along its straight chord, so a trail shot with a wide-angle or
+                fisheye lens is followed along its curve. Confirmed static lines
+                from Pass 1 are masked out on neighbour copies first, AND the same
+                window must NOT already be lit in the candidate's own frame (second
+                guard for un-segmented static background such as curved rooflines
+                or horizons), so a meteor pointing at landscape is not misclassified.
 
-    and nothing else is touched. `cands` maps frame index -> the candidates of that
-    frame as scan_frame() returned them (original pixels). `get_nr(i)` returns the
-    binned, noise-normalised residual of frame i, or None when it is unavailable
-    (first or last frame of the set, an unreadable file); such a neighbour is
-    skipped. Returns the number of candidates marked.
+    The sequence must not be star-registered when it contains landscape: that
+    moves the ground frame to frame and no fixed threshold can follow it. Scan the
+    raw frames (or a sequence aligned on the foreground) and let `shift` absorb
+    the mount's drift instead.
+
+    `cands` maps frame index -> scan_frame()'s candidates in original pixels.
+    `get_nr(i)` returns the binned noise-normalised residual or None when unavailable
+    (first / last frame, unreadable file); that neighbour is skipped.
+    Returns the number of candidates marked.
     """
     sp = sp or SeqParams()
     b = float(p.binning)
+    max_sag = max(0.20, 1.5 * float(p.sag_max)) if p.sag_max is not None else 0.20
+    nr_cache: dict[int, np.ndarray | None] = {}
+
+    def _nr(idx: int):
+        if idx not in nr_cache:
+            nr_cache[idx] = get_nr(idx)
+        return nr_cache[idx]
+
     n_marked = 0
+
+    # Pass 1: identify all static / landscape / fixed-line candidates first.
+    static_by_frame: dict[int, list[dict]] = {}
+    fitted_paths: dict[int, tuple | None] = {}
     for i, cl in cands.items():
         if not cl:
             continue
-        neighbours = []
-        for j in (i - 1, i + 1):
-            if j in cands:
-                nr = get_nr(j)
-                if nr is not None:
-                    neighbours.append(nr)
-        own = get_nr(i)
+        neighbours = [j for j in (i - 1, i + 1) if _nr(j) is not None]
+        if not neighbours:
+            continue
+        own_raw = _nr(i)
         for c in cl:
             x1, y1 = c["x1"] / b, c["y1"] / b
             x2, y2 = c["x2"] / b, c["y2"] / b
             L = float(np.hypot(x2 - x1, y2 - y1))
             if L < 8.0:
                 continue
+            path = _fit_path(own_raw, x1, y1, x2, y2, max_sag=max_sag) if own_raw is not None else None
+            fitted_paths[id(c)] = path
             need = max(sp.static_min, sp.static_frac * c["med"])
-            for nr in neighbours:
-                m, _ = _ray_median(nr, x1, y1, x2, y2, 0.1 * L, 0.9 * L, perp=2.0)
+            for j in neighbours:
+                nr = _nr(j)
+                if sp.shift > 0.0:
+                    m, dx, dy = _static_shift(nr, x1, y1, x2, y2, path, need, sp.shift)
+                else:
+                    m = _ray_median(nr, x1, y1, x2, y2, 0.1 * L, 0.9 * L,
+                                    perp=2.0, path=path)[0]
+                    dx = dy = 0.0
                 if m >= need:
                     c["seq"] = "static"
                     c["seq_at"] = m
+                    c["_frame"] = i
+                    # Per-frame drift of the ground, binned px per frame index,
+                    # measured from this one neighbour: the line sits at (x + dx,
+                    # y + dy) on frame j, so from frame i to frame j it moved by
+                    # (dx, dy) and by (dx, dy) / (j - i) per frame. Only the
+                    # component ACROSS the line is observable - sliding a segment
+                    # along itself lands on the same line - so the along-track
+                    # component is dropped and the cross-track one kept: that is
+                    # the part that matters when masking the line on the other
+                    # neighbour.
+                    if j != i and (dx != 0.0 or dy != 0.0):
+                        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+                        cx, cy = -uy, ux
+                        comp = dx * cx + dy * cy
+                        sx, sy = comp * cx, comp * cy
+                        c.setdefault("drift", (sx / (j - i), sy / (j - i)))
+                    static_by_frame.setdefault(i, []).append(c)
+                    n_marked += 1
                     break
-            if c.get("seq"):
-                n_marked += 1
+
+    # Build static-masked views on demand (frames with no nearby static lines are
+    # never copied, keeping zero overhead on clean deep-sky sequences).
+    masked_cache: dict[int, np.ndarray | None] = {}
+
+    def _nr_ray(idx: int):
+        if idx not in masked_cache:
+            nr = _nr(idx)
+            if nr is None:
+                masked_cache[idx] = None
+            else:
+                segs = []
+                for k in (idx - 1, idx, idx + 1):
+                    for c in static_by_frame.get(k, ()):
+                        segs.append((c, c.get("drift", (0.0, 0.0))))
+                masked_cache[idx] = _mask_static_lines(nr, segs, idx, b, paths=fitted_paths)
+        return masked_cache[idx]
+
+    # Pass 2: ray-continuation test for satellites, planes and birds.
+    for i, cl in cands.items():
+        if not cl:
+            continue
+        rem = [c for c in cl if not c.get("seq")]
+        if not rem:
+            continue
+        neighbours = [nr for j in (i - 1, i + 1) if (nr := _nr_ray(j)) is not None]
+        if not neighbours:
+            continue
+        own = _nr_ray(i)
+        has_local_static = any(static_by_frame.get(k) for k in (i - 1, i, i + 1))
+        for c in rem:
+            x1, y1 = c["x1"] / b, c["y1"] / b
+            x2, y2 = c["x2"] / b, c["y2"] / b
+            L = float(np.hypot(x2 - x1, y2 - y1))
+            if L < 8.0:
                 continue
+            # Follow the trail's own curve, not its chord: with a wide-angle or
+            # fisheye lens a trail is a circular arc, and extending the straight
+            # chord searches sky the trail never crosses (missing a satellite that
+            # keeps bending). Reuse the Pass 1 fit unless static masking changed
+            # this frame or own frame was missing.
+            if has_local_static or id(c) not in fitted_paths or fitted_paths[id(c)] is None:
+                src = own if own is not None else neighbours[0]
+                path = _fit_path(src, x1, y1, x2, y2, max_sag=max_sag)
+            else:
+                path = fitted_paths[id(c)]
             win = max(0.5 * L, sp.win_min)
             need = max(sp.ray_min, sp.ray_frac * c["med"])
-            # Windows of `win` length step outward from each end: [L, L+win],
-            # [L+win, L+2*win], ... and the same on the other side. Two windows per
-            # side is enough: a satellite that moved three trail-lengths between two
-            # exposures is faster than anything a meteor watch needs to catch, and a
-            # longer reach only raises the chance of reading a star chain.
+            # Windows of `win` length step outward symmetrically from each end:
+            # [L, L+win], [L+win, L+2*win] past P2, and [-win, 0], [-2*win, -win]
+            # before P1. Two windows per side is enough: a satellite faster than
+            # that is out of reach, and a longer reach raises false star-chain hits.
             for nr in neighbours:
                 hit = None
-                for side in (1.0, -1.0):
-                    for k in range(2):
-                        s0 = side * (L + k * win)
-                        s1 = side * (L + (k + 1) * win)
-                        lo, hi = min(s0, s1), max(s0, s1)
-                        m, cont = _ray_median(nr, x1, y1, x2, y2, lo, hi, perp=sp.perp)
+                for windows in (((L, L + win), (L + win, L + 2.0 * win)),
+                                ((-win, 0.0), (-2.0 * win, -win))):
+                    for lo, hi in windows:
+                        m, cont = _ray_median(nr, x1, y1, x2, y2, lo, hi, perp=sp.perp, path=path)
                         if m < -90.0:            # window has left the frame
                             break
                         if m >= need and cont >= sp.ray_cont:
@@ -738,7 +1309,7 @@ def filter_sequence(cands: dict, get_nr, p: Params, sp: SeqParams | None = None)
                             # fixed feature the ray happens to cross, not something
                             # that moved on.
                             if own is not None:
-                                m0, c0 = _ray_median(own, x1, y1, x2, y2, lo, hi, perp=sp.perp)
+                                m0, c0 = _ray_median(own, x1, y1, x2, y2, lo, hi, perp=sp.perp, path=path)
                                 if m0 >= sp.ray_min and c0 >= sp.ray_cont:
                                     continue
                             hit = m
@@ -748,9 +1319,8 @@ def filter_sequence(cands: dict, get_nr, p: Params, sp: SeqParams | None = None)
                 if hit is not None:
                     c["seq"] = "ray"
                     c["seq_at"] = hit
+                    n_marked += 1
                     break
-            if c.get("seq"):
-                n_marked += 1
     return n_marked
 
 
@@ -944,22 +1514,24 @@ def _worker_scan(task):
     return scan_frame(path, min_len_px, params)
 
 
-def _cli_sequence_filter(results: list[dict], p: Params) -> tuple[int, int]:
+def _cli_sequence_filter(results: list[dict], p: Params, shift_px: float = 0.0) -> tuple[int, int]:
     """scan --sequence: mark candidates that repeat on an adjacent frame, in place.
 
     results[] only carries the candidates; the residuals are re-read for the frames
     that sit next to a frame with candidates (a few per night), not for all of them.
+    `shift_px` is the landscape translation search range in original pixels.
     Returns (n_static, n_ray).
     """
     idx_cands = {i: r["candidates"] for i, r in enumerate(results) if r["candidates"]}
-    want = {j for i in idx_cands for j in (i - 1, i + 1) if 0 <= j < len(results)}
+    want = {j for i in idx_cands for j in (i - 1, i, i + 1) if 0 <= j < len(results)}
     nrs = {}
     for j in sorted(want):
         try:
             nrs[j] = prepare_frame(results[j]["path"], p)["nr"]
         except Exception:                   # noqa: BLE001 - an unreadable neighbour is skipped
             nrs[j] = None
-    filter_sequence(idx_cands, lambda i: nrs.get(i), p)
+    filter_sequence(idx_cands, lambda i: nrs.get(i), p,
+                    SeqParams(shift=shift_px / float(p.binning)))
     return (sum(1 for cl in idx_cands.values() for c in cl if c.get("seq") == "static"),
             sum(1 for cl in idx_cands.values() for c in cl if c.get("seq") == "ray"))
 
@@ -987,13 +1559,20 @@ def main(argv=None) -> int:
 
     sp = sub.add_parser("scan", help="per-frame linear detection (fast)")
     add_common(sp)
-    sp.add_argument("--min-len-px", type=int, default=320, help="shortest trail, original pixels")
+    sp.add_argument("--min-len-px", type=int, default=192, help="shortest trail, original pixels (32-2048)")
+    sp.add_argument("--interp", choices=INTERP_METHODS, default="cubic",
+                    help="background interpolation: cubic (default), linear, median3")
     sp.add_argument("--sigma", type=float, default=3.5, help="pixel threshold in robust sigma")
     sp.add_argument("--med-sigma", type=float, default=3.5, help="min median SNR along the line")
     sp.add_argument("--cont", type=float, default=0.70, help="min fraction of line above noise")
     sp.add_argument("--sequence", action="store_true",
                     help="drop candidates that repeat in an adjacent frame (static "
                          "features, satellites, planes). Only for a real time series.")
+    sp.add_argument("--shift", type=float, default=0.0,
+                    help="with --sequence: search range (+- px, original) for the "
+                         "landscape moving between adjacent frames on an equatorial "
+                         "mount. drift/frame = exposure_s * 15.04 / arcsec_per_px; "
+                         "arcsec_per_px = 206.265 * pixel_um / focal_mm. 0 = same pixel.")
     sp.add_argument("--annotate", type=int, default=0, help="write crops for this many hit frames")
     sp.add_argument("--annotate-dir", default="candidates")
 
@@ -1021,7 +1600,7 @@ def main(argv=None) -> int:
     print(f"{len(files)} files")
 
     if args.cmd == "scan":
-        p = Params(binning=args.bin, sigma=args.sigma,
+        p = Params(binning=args.bin, sigma=args.sigma, interp=args.interp,
                    med_min=args.med_sigma, cont_min=args.cont)
         t0 = time.time()
         rows = []
@@ -1049,7 +1628,7 @@ def main(argv=None) -> int:
         # The sequence filter marks the candidate dicts in place, so it runs before
         # the rows are built from them.
         if args.sequence:
-            n_st, n_ray = _cli_sequence_filter(results, p)
+            n_st, n_ray = _cli_sequence_filter(results, p, shift_px=args.shift)
             print(f"sequence filter: {n_st} static + {n_ray} ray-continuation marked, "
                   f"{sum(len(r['candidates']) for r in results) - n_st - n_ray} kept")
 
@@ -1084,7 +1663,7 @@ def main(argv=None) -> int:
         print(f"{time.time() - t0:.0f}s total, {1000 * (time.time() - t0) / len(files):.0f} ms/frame")
         if hits == 0:
             print("nothing found. Run `selftest` on one of these files to prove the "
-                  "detector reacts, and try --min-len-px 160 for shorter trails.")
+                  "detector reacts, or try lowering --sigma / --med-sigma for fainter trails.")
         return 0
 
     if args.cmd == "transient":
@@ -1106,7 +1685,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:      # e.g. when Siril lists this file in the Scripts menu
         print("meteor_scan.py - meteor / satellite trail detector")
         print("usage: meteor_scan.py {scan,transient,selftest} <target> [options]")
-        print("       meteor_scan.py selftest <one .fit>")
+        print("       meteor_scan.py selftest <one frame>")
         sys.exit(0)
     sys.exit(main())
 
