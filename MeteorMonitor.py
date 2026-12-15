@@ -10,7 +10,8 @@ Rather than copying the sources in, this launcher points Siril at the checkout, 
 there is only ever one copy to edit. The checkout path is found in this order:
 
 1. the SIRIL_SCRIPTS_REPO environment variable
-2. meteor_monitor_repo.txt next to this file (absolute path, '#' starts a comment)
+2. MeteorMonitor.path next to this file - one absolute path, '#' starts a comment.
+   (meteor_monitor_repo.txt is the older name of the same file and still works.)
 3. this file's own directory - the sources were copied in, not linked
 """
 
@@ -25,14 +26,38 @@ def _roots():
     env = os.environ.get("SIRIL_SCRIPTS_REPO")
     if env:
         yield env
-    conf = os.path.join(_HERE, "meteor_monitor_repo.txt")
-    if os.path.isfile(conf):
-        with open(conf, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.split("#", 1)[0].strip()
-                if line:
-                    yield line
+    for name in ("MeteorMonitor.path", "meteor_monitor_repo.txt"):
+        conf = os.path.join(_HERE, name)
+        if os.path.isfile(conf):
+            with open(conf, encoding=_sniff(conf)) as fh:
+                for line in fh:
+                    line = line.split("#", 1)[0].strip()
+                    if line:
+                        yield line
     yield _HERE
+
+
+def _sniff(conf: str) -> str:
+    """Encoding of the .path file, whatever Notepad was told to save it as.
+
+    Notepad's "UTF-8" on Windows 10 1903+ and its older "Unicode" both write a
+    BOM; utf-8-sig strips the UTF-8 one, and a UTF-16 file (which utf-8 cannot
+    even decode) is picked up from its \xff\xfe / \xfe\xff signature. Anything
+    else is read as UTF-8 with the system code page as a last resort, so a
+    hand-edited file can never take the launcher down with a traceback.
+    """
+    with open(conf, "rb") as fh:
+        head = fh.read(4)
+    if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
+        return "utf-16"
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    try:
+        with open(conf, encoding="utf-8") as fh:
+            fh.read()
+        return "utf-8"
+    except UnicodeDecodeError:
+        return "locale"
 
 
 def _target():
@@ -49,7 +74,7 @@ def _run():
         raise SystemExit(
             "Meteor Monitor: siril_meteor_plugin.py not found.\n"
             "Set SIRIL_SCRIPTS_REPO to the checkout, or write that path into\n"
-            f"{os.path.join(_HERE, 'meteor_monitor_repo.txt')}"
+            f"{os.path.join(_HERE, 'MeteorMonitor.path')}"
         )
     # meteor_scan.py sits next to the plugin; the plugin inserts its own directory too,
     # but doing it here makes tracebacks read sanely.

@@ -35,10 +35,12 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import importlib
 import json
 import os
 import queue
 import struct
+import subprocess
 import sys
 import threading
 import traceback
@@ -69,7 +71,7 @@ except ImportError:                     # some minimal python builds ship withou
     UI = None
     HAVE_TK = False
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 MAX_WORKERS = 3
 
 # Background (DBE) interpolation choices shown in the UI -> meteor_scan.Params.interp
@@ -82,14 +84,116 @@ INTERP_LABELS = tuple(lbl for lbl, _ in INTERP_CHOICES)
 INTERP_MAP = dict(INTERP_CHOICES)
 
 _CORE = None
+_CORE_LOCK = threading.Lock()
+
+# opencv-python 5.0 is the first release with the HoughLinesP behaviour the core was
+# tuned against; older 4.x builds pass the import check but change candidate counts.
+# A missing cv2 is pip-installed on first scan; a 4.x one is only reported (see
+# _ensure_cv2 for why an in-process upgrade is not safe).
+CV2_PACKAGE = "opencv-python"
+CV2_REQUIRE = ">=5.0.0"
 
 
-def core():
-    """meteor_scan pulls in cv2 (~0.3 s). Do not pay for it before a scan."""
+class CoreUnavailable(RuntimeError):
+    """meteor_scan could not be made importable. `hint` is what the user should do."""
+
+
+def _cv2_problem(exc):
+    """Why cv2 did not import, as (diagnosis, hint). None if it actually did import."""
+    try:
+        import cv2  # noqa: F401
+        v = cv2.__version__
+    except ImportError as e:
+        msg = str(e)
+        if "libGL" in msg or "libGLX" in msg or "libXext" in msg:
+            return ("missing_system_lib", msg)
+        return ("missing", msg)
+    if v.split(".")[0].isdigit() and int(v.split(".")[0]) < 5:
+        return ("too_old", v)
+    return None
+
+
+def _ensure_cv2(status=None):
+    """Make `import cv2` work, installing opencv-python into Siril's venv if needed.
+
+    Siril only pip-installs sirilpy, so on every platform cv2 is the user's job - and
+    without it the plugin opens fine but every frame fails silently. Rather than a
+    README line, try the import, and if it fails work out why: not installed -> pip
+    install into sys.executable (Siril's venv, the same thing ensure_installed does,
+    but we keep the version check and the error text); installed but unloadable ->
+    that is a missing system library (libGL on a headless Linux), which pip cannot
+    fix; too old -> the command to run with Siril closed. Returns the cv2 version
+    string. Raises CoreUnavailable.
+    """
+    prob = _cv2_problem(None)
+    if prob is None:
+        import cv2
+        return cv2.__version__
+
+    kind, detail = prob
+    want = f"{CV2_PACKAGE}{CV2_REQUIRE}"
+    manual = f"{sys.executable} -m pip install {want}"
+    if kind == "missing_system_lib":
+        raise CoreUnavailable(
+            f"OpenCV 已安装但加载失败，缺少系统库：\n{detail}\n\n"
+            "Debian / Ubuntu：sudo apt install libgl1 libglib2.0-0\n"
+            "Fedora：sudo dnf install mesa-libGL glib2\n"
+            "Arch：sudo pacman -S libgl glib2")
+    if kind == "too_old":
+        # Not auto-upgraded: the old build's C extension is already mapped into
+        # this process, and on Windows pip cannot replace a DLL that is in use -
+        # the upgrade would land half-done and leave the venv broken. The user
+        # runs the command with Siril closed, which is the only reliable way.
+        raise CoreUnavailable(
+            f"OpenCV {detail} 太旧，需要 {CV2_REQUIRE}。\n\n"
+            f"关闭 Siril，在终端执行下面的命令，然后重新打开 Siril：\n\n"
+            f"  {manual}")
+
+    if status:
+        status(f"未检测到 OpenCV，正在安装 {want} …")
+
+    # numpy is already there (sirilpy depends on it); pip goes through Siril's own
+    # interpreter, so the wheel lands in the venv the plugin is running from.
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", want],
+                           capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        raise CoreUnavailable("安装 OpenCV 超时（15 分钟）。检查网络后重试，或手动执行：\n"
+                              f"  {manual}") from None
+    if r.returncode != 0:
+        tail = "\n".join((r.stderr or r.stdout or "").strip().splitlines()[-8:])
+        raise CoreUnavailable(
+            f"安装 OpenCV 失败。手动执行下面的命令后重试：\n\n"
+            f"  {manual}\n\n{tail}") from None
+    # a cv2 that was imported-and-failed earlier is cached as a broken entry; drop it.
+    # invalidate_caches() empties the per-directory FileFinder caches, but the
+    # top-level sys.path_importer_cache can still hold a FileFinder whose listing
+    # predates the wheel - clear it too, or the just-installed cv2 stays invisible.
+    for k in [k for k in sys.modules if k == "cv2" or k.startswith("cv2.")]:
+        del sys.modules[k]
+    importlib.invalidate_caches()
+    sys.path_importer_cache.clear()
+    prob = _cv2_problem(None)
+    if prob is not None:
+        raise CoreUnavailable(f"OpenCV 已安装但仍无法导入：{prob[1]}。重启 Siril 后重试。")
+    import cv2
+    return cv2.__version__
+
+
+def core(status=None):
+    """meteor_scan (and therefore cv2), loaded on first use and made to work.
+
+    Thread-safe: several workers call this at once on the first scan. `status` is an
+    optional callback for progress text; it is only called from the calling thread.
+    """
     global _CORE
-    if _CORE is None:
-        import meteor_scan
-        _CORE = meteor_scan
+    with _CORE_LOCK:
+        if _CORE is None:
+            ver = _ensure_cv2(status)
+            if status:
+                status(f"OpenCV {ver} 就绪")
+            import meteor_scan
+            _CORE = meteor_scan
     return _CORE
 
 
@@ -262,8 +366,8 @@ def scan_one(job):
     """Worker: one file -> (index, result dict). Never raises: one unreadable frame
     must not abort a 600-frame scan."""
     i, path, min_len_px, params = job
-    M = core()
     try:
+        M = core()
         prep = M.prepare_frame(path, params)
         r = M.scan_frame(path, min_len_px, params, prep=prep)
         r["nr"] = prep["nr"]
@@ -275,16 +379,19 @@ def scan_one(job):
 def scan_frame_array(job):
     """Fallback worker: pixel data handed over by Siril (FITSEQ / SER)."""
     i, arr, min_len_px, params = job
-    M = core()
-    prep = M.prepare_array(arr, params)
-    nr, sig = prep["nr"], prep["sigma"]
-    min_len = max(int(round(min_len_px / params.binning)), 8)
-    cands = M.detect_lines(nr, min_len, params, b=prep.get("b"))
-    for c in cands:
-        c["length_px"] = c["length"] * params.binning
-        for k in ("x1", "y1", "x2", "y2"):
-            c[k] *= params.binning
-    return i, dict(path=None, sigma=sig, candidates=cands, nr=nr)
+    try:
+        M = core()
+        prep = M.prepare_array(arr, params)
+        nr, sig = prep["nr"], prep["sigma"]
+        min_len = max(int(round(min_len_px / params.binning)), 8)
+        cands = M.detect_lines(nr, min_len, params, b=prep.get("b"))
+        for c in cands:
+            c["length_px"] = c["length"] * params.binning
+            for k in ("x1", "y1", "x2", "y2"):
+                c[k] *= params.binning
+        return i, dict(path=None, sigma=sig, candidates=cands, nr=nr)
+    except Exception as e:              # noqa: BLE001 - same contract as scan_one
+        return i, dict(path=None, sigma=0.0, candidates=[], error=f"{type(e).__name__}: {e}")
 
 
 # ----------------------------------------------------------------------------- UI
@@ -376,11 +483,17 @@ class Plugin:
         self._param_row(card, 0, "minlen", "最短长度 px", 32, 2048, 192, 4, "{:.0f}")
         self._param_row(card, 1, "snr", "亮度（积分 SNR）", 20, 200, 45, 1, "{:.0f}")
         self._param_row(card, 2, "sag", "最大弯曲 %", 0.5, 8.0, 3.0, 0.1, "{:.1f}")
-        self._param_row(card, 3, "shift", "地景平移 px", 0, 200, 0, 2, "{:.0f}")
+        self._shift_user = False       # set once the user moves the slider; auto-fill stops then
+        self._shift_auto = None        # (drift, suggested, note) from the FITS header, if any
+        self._param_row(card, 3, "shift", "地景平移 px", 0, 200, 0, 2, "{:.0f}",
+                        command=lambda _v: setattr(self, "_shift_user", True))
         _shift_tip = (
             "序列过滤的 Pass 1（静止剔除）在相邻帧搜索地景的 2-D 平移范围（±，原图像素）。\n"
             "赤道仪跟踪时星点不动、地景以恒星速率漂移，默认 0 只查同一像素，地景会漏判；\n"
             "固定三脚架地景不动，保持 0。\n\n"
+            "能读到 FITS 头（焦距 / 像元 / 曝光，或已解算的 WCS）时，插件在打开目标后按下面的\n"
+            "公式自动填入，并留出边缘畸变（×1.26）与导星误差（×1.25）的余量；读不到就保持 0。\n"
+            "手动改过一次后不再自动覆盖。\n\n"
             "如何估算（按角分辨率换算）：\n"
             "  每帧漂移 px = 曝光秒数 × 15.04 ″/s ÷ 像元角分辨率（″/px）\n"
             "  像元角分辨率 = 206.265 × 像元尺寸(µm) ÷ 焦距(mm)\n"
@@ -547,10 +660,10 @@ class Plugin:
 
     # -- small layout helpers ---------------------------------------------
 
-    def _param_row(self, parent, row, key, label, lo, hi, dflt, step, fmt):
+    def _param_row(self, parent, row, key, label, lo, hi, dflt, step, fmt, command=None):
         tk.Label(parent, text=label, bg=UI.BG, fg=UI.FG).grid(
             row=row, column=0, sticky="w", pady=4)
-        w = UI.ValueSlider(parent, lo=lo, hi=hi, step=step, value=dflt, fmt=fmt)
+        w = UI.ValueSlider(parent, lo=lo, hi=hi, step=step, value=dflt, fmt=fmt, command=command)
         w.grid(row=row, column=1, columnspan=2, sticky="ew", padx=(12, 0), pady=4)
         self.vars[key] = w
 
@@ -580,12 +693,27 @@ class Plugin:
             is_seq, fn = peek_target(self.siril)
         except Exception:               # noqa: BLE001
             is_seq, fn = False, None
-        self.q.put(("target", is_seq, fn))
+        sug = None
+        if fn and _CORE is not None:
+            # Only a hint; never trigger the OpenCV install from a background thread
+            # the user did not start. Before the first scan there is no core yet, so
+            # the first scan's params() does the installing and the next 刷新 fills this in.
+            try:
+                sug = _CORE.suggest_shift(_CORE.read_header(fn))
+            except Exception:           # noqa: BLE001 - JPEG / TIFF / unreadable: no hint, stay 0
+                sug = None
+        self.q.put(("target", is_seq, fn, sug))
 
-    def _on_target(self, is_seq, fn):
+    def _on_target(self, is_seq, fn, shift_hint=None):
+        self._shift_auto = shift_hint
         if fn:
             self.lbl_target.configure(text=self._short(os.path.basename(fn)), fg=UI.FG)
             self._set_status(f"Siril 当前打开的是{'序列' if is_seq else '单帧图像'}")
+            if shift_hint and not self._shift_user:
+                _drift, sug, note = shift_hint
+                if sug > 0:
+                    self.vars["shift"].set(sug, notify=False)
+                    self._set_status(f"地景平移按 FITS 头填入：{note}")
         elif is_seq:
             self.lbl_target.configure(text="未打开图像", fg=UI.DIM)
             self._set_status("Siril 当前打开的是序列，但读不到帧文件名")
@@ -611,8 +739,12 @@ class Plugin:
         Hough (default) runs 3-sigma PPHT seeding. Radon is the faint-trail mode:
         planned to implement Nir et al. (2018) Fast Radon Transform; currently backed
         by the 2-sigma faint Hough preset until FRT is integrated.
+
+        This is where cv2 is first needed, so it is where the OpenCV install
+        happens (core()): on the UI thread, on the user's click, with the
+        status line saying so. Raises CoreUnavailable if that fails.
         """
-        M = core()
+        M = core(status=self._set_status)
         interp = INTERP_MAP.get(self.var_interp.get(), "cubic")
         if self.var_sens.get() == "Radon":
             return M.Params.faint(sag_max=float(self.vars["sag"].get()) / 100.0,
@@ -632,12 +764,24 @@ class Plugin:
             return
         for vs in self.vars.values():       # accept a typed, not yet committed number
             vs.commit()
-        p = self.params()
+        # The first scan may have to install OpenCV first; that takes minutes on
+        # a slow link, so say so and keep the button from being clicked again.
+        self.btn_scan.configure(state="disabled")
+        self._set_status("正在准备检测引擎…")
+        self.root.update_idletasks()
+        try:
+            p = self.params()
+        except CoreUnavailable as e:
+            messagebox.showerror("Meteor Scan", str(e))
+            self._set_status("OpenCV 不可用，扫描未开始")
+            self.btn_scan.configure(state="normal")
+            return
         min_len = float(self.vars["minlen"].get())
         seq_mode = bool(self.var_mode.get())
         if seq_mode and not self._sequence_open():
             self.var_mode.set(False)
             messagebox.showwarning("Meteor Scan", "Siril 未加载序列")
+            self.btn_scan.configure(state="normal")
             return
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
@@ -775,7 +919,7 @@ class Plugin:
                     self.bar.set(0.0)
                     self._set_status(f"扫描 {msg[1]} 帧…")
                 elif kind == "target":
-                    self._on_target(msg[1], msg[2])
+                    self._on_target(msg[1], msg[2], msg[3] if len(msg) > 3 else None)
                 elif kind == "status":
                     self._set_status(msg[1])
                 elif kind == "alert":

@@ -167,6 +167,77 @@ class Params:
     sag_max: float | None = 0.03   # max sagitta / chord, None disables the arc gate
 
 
+# ---------------------------------------------------------------- landscape shift hint
+SIDEREAL_ARCSEC = 15.0411      # arcsec / s, sky motion of the ground on an equatorial mount
+EDGE_DISTORTION = 1.26          # local scale at the edge of a 23 mm field / centre, pinhole worst case
+GUIDE_MARGIN = 1.25             # guiding error, periodic error, polar misalignment: +25 %
+
+
+def suggest_shift(hdr: dict | None) -> tuple[float, float, str] | None:
+    """Landscape drift per frame from the FITS header -> (drift_px, suggested_px, note).
+
+    On an equatorial mount the stars sit still and the ground slides at the
+    sidereal rate. The pixel scale comes from FOCALLEN + XPIXSZ (what every ASIAIR
+    / camera raw has) or, failing that, from a solved WCS (CDELT or the CD matrix).
+    Nothing in the header says whether the mount tracks, so the caller decides
+    whether to apply the value; this only answers "if it tracks, how far?".
+
+    suggested = ceil(drift x EDGE_DISTORTION x GUIDE_MARGIN), i.e. the centre-of-field
+    drift widened for the pinhole scale change at the field edge and for ordinary
+    guiding error. The two factors are fixed, not derived: neither distortion nor
+    guiding error is observable from the header, and the search itself already
+    tolerates ~3 px across the line, so a tighter number buys nothing. Returns None
+    when the header lacks what is needed; (0, 0, note) when the drift rounds to 0.
+    """
+    if not hdr:
+        return None
+
+    def num(*keys):
+        for k in keys:
+            v = hdr.get(k)
+            if v is None or v == "":
+                continue
+            try:
+                return float(str(v).split("/")[0].strip().strip("'").strip())
+            except ValueError:
+                continue
+        return None
+
+    scale = None   # arcsec / px at the field centre
+    how = ""
+    focal, pix = num("FOCALLEN", "FOCAL"), num("XPIXSZ", "PIXSZ1", "XPIXSZ1")
+    if focal and pix and focal > 0 and pix > 0:
+        scale = 206.264806 * pix / focal
+        how = f"{focal:g} mm / {pix:g} µm"
+    else:
+        # Standard WCS: CDELT and the CD matrix are DEGREES per pixel, always
+        # (FITS WCS paper I/II). No guessing at arcseconds - a 0.43 "/px long
+        # focus and a mislabelled 0.43 deg would be indistinguishable.
+        cd11, cd12, cd21, cd22 = num("CD1_1"), num("CD1_2"), num("CD2_1"), num("CD2_2")
+        cdelt = num("CDELT1")
+        if cd11 is not None and cd22 is not None and cd12 is not None and cd21 is not None:
+            det = abs(cd11 * cd22 - cd12 * cd21)
+            if det > 0:
+                scale = (det ** 0.5) * 3600.0
+                how = "WCS CD 矩阵"
+        elif cdelt:
+            scale = abs(cdelt) * 3600.0
+            how = "WCS CDELT"
+    if scale is None or scale <= 0:
+        return None
+    exptime = num("EXPTIME", "EXPOSURE", "TELAPSE")
+    if not exptime or exptime <= 0:
+        return None
+    drift = exptime * SIDEREAL_ARCSEC / scale
+    # round to 0.01 px for the note, then decide
+    if drift < 0.5:
+        return 0.0, 0.0, f"{how}, {exptime:g} s → 每帧漂移 {drift:.2f} px，无需搜索"
+    import math
+    sug = int(math.ceil(drift * EDGE_DISTORTION * GUIDE_MARGIN))
+    return drift, float(sug), (f"{how}, {exptime:g} s → 每帧漂移 {drift:.1f} px，"
+                               f"含边缘畸变与导星余量 ×{EDGE_DISTORTION * GUIDE_MARGIN:.2f} → {sug} px")
+
+
 def bin_array(a: np.ndarray, binning: int = 4) -> np.ndarray:
     """Block-average a 2-D array. Used for both FITS files and arrays handed over by Siril."""
     hh, ww = a.shape[:2]
