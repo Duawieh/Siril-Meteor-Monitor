@@ -39,6 +39,8 @@ import importlib
 import json
 import os
 import queue
+import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -71,7 +73,7 @@ except ImportError:                     # some minimal python builds ship withou
     UI = None
     HAVE_TK = False
 
-VERSION = "0.3.1"
+VERSION = "0.5.0"
 MAX_WORKERS = 3
 
 # Background (DBE) interpolation choices shown in the UI -> meteor_scan.Params.interp
@@ -250,30 +252,44 @@ class Target:
 _SEQ_HEADER = "!4q3Q4qdQqQq"          # layout of GET_SEQ, see sirilpy.get_seq()
 
 
-def _seq_state(siril):
-    """(frame count, current frame index) in ONE request, or None.
+def _seq_info(siril):
+    """Sequence metadata from ONE GET_SEQ request, or None.
 
     sirilpy.get_seq() fetches imgdata, regdata and stats for every frame - three
-    round-trips each, minutes on 600 frames. Those fields float AFTER the header we
-    need in the same response, so one private request is enough.
+    round-trips each, minutes on 600 frames. Those fields float AFTER the header
+    in the same response, so one private request is enough. The sequence name
+    follows the header as a null-terminated UTF-8 string.
     """
     try:
         from sirilpy.enums import _Command
         resp = siril._request_data(_Command.GET_SEQ)
         size = struct.calcsize(_SEQ_HEADER)
         v = struct.unpack(_SEQ_HEADER, resp[:size])
+        seqname = resp[size:].split(b"\x00", 1)[0].decode("utf-8", "replace")
     except Exception:                   # noqa: BLE001 - older / changed sirilpy
         return None
     n, beg, cur = int(v[0]), int(v[9]), int(v[15])
     if n <= 0:
         return None
-    if beg <= cur < beg + n:            # current is a file number
-        idx = cur - beg
-    elif 0 <= cur < n:                  # already an index
-        idx = cur
-    else:
-        idx = 0
-    return n, idx
+    # seq->current is a 0-based frame index (seq_load_image() sets it from the
+    # index it was given, and the frame list highlights COLUMN_INDEX - 1). The
+    # negative values RESULT_IMAGE / UNRELATED_IMAGE / SCALED_IMAGE (-1 / -2 /
+    # -3) mean a single image is on screen while the sequence stays loaded, so
+    # no frame of the sequence is displayed.
+    idx = cur if 0 <= cur < n else -1
+    return dict(number=n, selnum=int(v[1]), fixed=int(v[2]), layers=int(v[3]),
+                width=int(v[4]), height=int(v[5]), variable=bool(v[6]),
+                reference=int(v[8]), beg=beg, end=int(v[10]), fz=bool(v[12]),
+                type=int(v[13]), index=idx, seqname=seqname)
+
+
+def _seq_state(siril):
+    """(frame count, current frame index, -1 if a single image is shown) in ONE
+    request, or None."""
+    info = _seq_info(siril)
+    if info is None:
+        return None
+    return info["number"], info["index"]
 
 
 def sequence_open(siril):
@@ -313,18 +329,12 @@ def peek_target(siril):
                 seq = siril.get_seq()
                 n = int(getattr(seq, "number", 0) or 0)
                 cur = int(getattr(seq, "current", 0) or 0)
-                beg = int(getattr(seq, "beg", 0) or 0)
-                if beg <= cur < beg + n:
-                    idx = cur - beg
-                elif 0 <= cur < n:
-                    idx = cur
-                else:
-                    idx = 0
+                idx = cur if 0 <= cur < n else -1
             except Exception:           # noqa: BLE001
-                n, idx = 0, 0
+                n, idx = 0, -1
         else:
             n, idx = st
-        if 0 <= idx < n:
+        if 0 <= idx < n:                # a frame of the sequence is on screen
             try:
                 fn = siril.get_seq_frame_filename(idx)
             except Exception:           # noqa: BLE001
@@ -336,21 +346,23 @@ def resolve_target(siril) -> Target | None:
     """Ask Siril what is open. Sequence wins over a single image.
 
     Only the header is read here; per-frame filenames come later, in the scan
-    worker (Target.ensure_paths).
+    worker (Target.ensure_paths). A sequence's label is its name, which is
+    also what its .smm is called (_cache_stems() looks the name up the same
+    way), so a scan and a refresh always agree on the one file.
     """
     if siril is None:
         return None
     if sequence_open(siril):
-        st = _seq_state(siril)
-        if st is not None:
-            n = st[0]
-        else:
+        info = _seq_info(siril)
+        n = info["number"] if info is not None else 0
+        if n <= 0:
             try:
                 n = int(siril.get_seq().number)
             except Exception:           # noqa: BLE001
                 n = 0
         if n > 0:
-            return Target("sequence", f"序列 · {n} 帧", None, list(range(n)))
+            name = (info.get("seqname") if info else "") or ""
+            return Target("sequence", _seq_base_name(name), None, list(range(n)))
     try:
         fn = siril.get_image_filename()
     except Exception:                   # noqa: BLE001
@@ -358,6 +370,571 @@ def resolve_target(siril) -> Target | None:
     if fn:
         return Target("image", os.path.basename(fn), [fn], [0])
     return None
+
+
+# ----------------------------------------------------------------- sequence output
+# Siril's "apply to sequence" pattern (src/core/processing.c): the result is a
+# new sequence named <prefix><original name>, of the same type as the input -
+# regular FITS files stay regular FITS files, FITSEQ stays FITSEQ, SER stays
+# SER - and only the processed (here: meteor-passing) frames are copied, in
+# their original order. The helpers below reproduce that layout without
+# touching the loaded sequence's selection state.
+
+SEQ_REGULAR, SEQ_SER, SEQ_FITSEQ = 0, 1, 2          # sirilpy SequenceType values
+_FITSEQ_EXTS = (".fit", ".fits", ".fts", ".fit.fz", ".fits.fz", ".fts.fz")
+_SEQ_PREFIX_BAD = set("/\\:*?\"<>|'")
+
+
+def valid_seq_prefix(prefix):
+    """None if usable as a new file-name prefix, else the reason it is not."""
+    if not prefix:
+        return "序列前缀不能为空"
+    if any(ch in _SEQ_PREFIX_BAD or ord(ch) < 32 for ch in prefix):
+        # ' is not a path character but it terminates the quoted name in the .seq
+        # S line, which Siril parses with '%511[^']'
+        return "序列前缀不能包含 / \\ : * ? \" < > | ' 等字符"
+    if prefix in (".", ".."):
+        return "序列前缀无效"
+    return None
+
+
+def _seq_base_name(seqname):
+    return seqname.replace("\\", "/").rstrip("/").split("/")[-1]
+
+
+def _stem_of_frame(path):
+    """The .smm stem a FITS sequence falls back to when its name is unknown:
+    the frame's file name without its number (light_001.fit -> light_)."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    m = re.match(r"^(.*?)(\d+)$", stem)
+    return m.group(1) if m else stem
+
+
+def _frame_suffix(bn, base):
+    """(file number text, extension incl. .fz) of one frame file name.
+
+    Siril's fit_sequence_get_image_filename_prefixed() rebuilds a name as
+    <prefix><basename><zero-padded number><com_ext>, so both halves are taken
+    from the name itself rather than from os.path.splitext(), which would cut a
+    .fit.fz frame down to .fz.
+    """
+    low = bn.lower()
+    for ext in _FITSEQ_EXTS:
+        if low.endswith(ext):
+            stem = bn[:len(bn) - len(ext)]
+            break
+    else:
+        stem, ext = os.path.splitext(bn)
+    tail = stem[len(base):] if base and stem.startswith(base) else ""
+    if not tail.isdigit():
+        m = re.search(r"(\d+)$", stem)
+        tail = m.group(1) if m else ""
+    return tail, ext
+
+
+def _find_seq_container(directory, base, kind):
+    """Path of the single-file sequence (FITSEQ / SER) on disk, or None."""
+    if not directory:
+        return None
+    exts = (".ser",) if kind == SEQ_SER else _FITSEQ_EXTS
+    for ext in exts:
+        p = os.path.join(directory, base + ext)
+        if os.path.isfile(p):
+            return p
+    try:
+        files = {name.lower(): name for name in os.listdir(directory)}
+    except OSError:
+        return None
+    for ext in exts:
+        found = files.get((base + ext).lower())
+        if found:
+            return os.path.join(directory, found)
+    return None
+
+
+def _locate_container(seqname, workdir, kind):
+    """The FITSEQ / SER file behind a sequence name.
+
+    A sequence name may carry a directory (load_seq with a path, or a sequence
+    outside Siril's cwd); try that first, then Siril's working directory.
+    """
+    base = _seq_base_name(seqname or "")
+    if not base:
+        return None
+    for directory in (os.path.dirname(os.path.abspath(seqname)) if
+                      os.path.dirname(seqname or "") else None, workdir):
+        if not directory:
+            continue
+        found = _find_seq_container(directory, base, kind)
+        if found:
+            return found
+    return None
+
+
+def _seq_sname(name, directory, workdir):
+    """The name to write in the S line so Siril finds the frames from its cwd."""
+    if workdir and os.path.normcase(os.path.abspath(directory)) == \
+            os.path.normcase(os.path.abspath(workdir)):
+        return name
+    return (os.path.join(directory, name)).replace("\\", "/")
+
+
+def _write_seq_file(path, name, kind, count, fixed=0, beg=0, filenums=None, fz=False,
+                    layers=0, seqname=None):
+    """Mirror of Siril's writeseqfile() for a freshly created subset sequence.
+
+    `seqname` is what goes in the S line: Siril resolves every frame as
+    <S-line name><number><ext>, so it must carry the directory whenever the
+    sequence does not live in Siril's working directory. `layers` is the source
+    sequence's channel count; -1 lets Siril fill it in from the first frame it
+    opens, which is what it writes for a freshly created sequence.
+    """
+    sname = seqname if seqname is not None else name
+    lines = [
+        "#Siril sequence file. Contains list of images, selection, registration data and statistics",
+        "#S 'sequence_name' start_index nb_images nb_selected fixed_len reference_image version variable_size fz_flag drizzle",
+    ]
+    fz_flag = 1 if fz else 0
+    lay = layers if layers > 0 else -1
+    if kind == SEQ_REGULAR:
+        lines.append(f"S '{sname}' {beg} {count} {count} {fixed} -1 6 0 {fz_flag} 0")
+        lines.append(f"L {lay}")
+        for num in (filenums or []):
+            lines.append(f"I {num} 1")
+    else:
+        lines.append(f"S '{sname}' 0 {count} {count} 0 -1 6 0 {fz_flag} 0")
+        lines.append("TF" if kind == SEQ_FITSEQ else "TS")
+        lines.append(f"L {lay}")
+        for i in range(count):
+            lines.append(f"I {i} 1")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def _remove_prefixed_outputs(directory, name, kind, ext):
+    """Delete a previous run's output for this prefix, like Siril's apply-to-seq.
+
+    Siril's remove_prefixed_sequence_files() unlinks <prefix><name>.<ext> and
+    <prefix><name><number>.<ext> for every frame before writing, so a shorter
+    second run does not leave stale frames behind. Matching is on the *new*
+    file names only - never on the original ones.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    seq_file = (name + ".seq").lower()
+    exts = (ext,) if kind == SEQ_REGULAR else (
+        (".ser",) if kind == SEQ_SER else _FITSEQ_EXTS)
+    for fn in names:
+        full = os.path.join(directory, fn)
+        if not os.path.isfile(full):
+            continue
+        low = fn.lower()
+        if low == seq_file:
+            pass
+        elif kind == SEQ_REGULAR:
+            if not any(fn.startswith(name) and low.endswith(e.lower()) for e in exts):
+                continue
+            suffix = fn[len(name):]
+            for e in exts:
+                if suffix.lower().endswith(e.lower()):
+                    suffix = suffix[:len(suffix) - len(e)]
+                    break
+            if not suffix.isdigit():
+                continue
+        elif not any(low == (name + e).lower() for e in exts):
+            continue
+        try:
+            os.remove(full)
+        except OSError:
+            pass
+
+
+def _copy_range(src_fh, dst_fh, offset, length, chunk=4 * 1024 * 1024):
+    src_fh.seek(0, os.SEEK_END)
+    if offset + length > src_fh.tell():
+        raise ValueError("源文件数据不完整")
+    src_fh.seek(offset)
+    left = length
+    while left > 0:
+        buf = src_fh.read(min(chunk, left))
+        if not buf:
+            raise ValueError("源文件提前结束")
+        dst_fh.write(buf)
+        left -= len(buf)
+
+
+def _fits_cards(fh, start):
+    """Read a FITS header block chain; returns (cards, end_pos)."""
+    fh.seek(start)
+    cards = []
+    pos = start
+    while True:
+        block = fh.read(2880)
+        if len(block) < 2880:
+            raise ValueError("FITS 头被截断")
+        for i in range(0, 2880, 80):
+            card = block[i:i + 80]
+            if card[:3] == b"END":
+                return cards, pos + i + 80
+            cards.append(card)
+        pos += 2880
+
+
+def _card_key(card):
+    return card[:8].decode("ascii", "replace").strip()
+
+
+def _card_value(card):
+    txt = card[10:].split(b"/", 1)[0].decode("ascii", "replace").strip()
+    return txt.strip("' ")
+
+
+def _fits_image_hdus(path):
+    """[(start, hdr_end, end, cards)] per image HDU, matching Siril's _find_hdus."""
+    out = []
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        pos = 0
+        while pos + 2880 <= size:
+            start = pos
+            cards, end_pos = _fits_cards(fh, start)
+            hdr_end = start + ((end_pos - start + 2879) // 2880) * 2880
+            kv = {}
+            for card in cards:
+                if card[8:10] == b"= ":
+                    kv[_card_key(card)] = _card_value(card)
+            try:
+                naxis = int(kv.get("NAXIS", "0") or 0)
+                bitpix = int(kv.get("BITPIX", "0") or 0)
+                pcount = int(kv.get("PCOUNT", "0") or 0)
+                gcount = int(kv.get("GCOUNT", "1") or 1)
+                dims = [int(kv.get(f"NAXIS{k}", "0") or 0)
+                        for k in range(1, naxis + 1)]
+            except ValueError:
+                raise ValueError("FITS 头关键字无效") from None
+            nbytes = 0
+            if naxis > 0:
+                n = abs(bitpix) // 8
+                for d in dims:
+                    n *= d
+                nbytes = (n + pcount) * gcount
+            end = hdr_end + ((nbytes + 2879) // 2880) * 2880 if nbytes > 0 else hdr_end
+            extname = kv.get("EXTNAME", "")
+            skip = extname.startswith(("ICCProfile", "Thumbnail", "HDRLET", "WCS", "D2IM"))
+            if not skip and naxis >= 2 and nbytes > 0:
+                out.append((start, hdr_end, end, cards))
+            pos = end
+    return out
+
+
+_SIMPLE_CARD = b"SIMPLE  =                    T / file does conform to FITS standard"
+_EXTEND_CARD = b"EXTEND  =                    T / FITS dataset may contain extensions"
+# Primary HDU that holds no data: placed in front of a compressed first frame so
+# the .fz table keeps its own header (see _is_compressed_hdu).
+_EMPTY_PRIMARY = (
+    _SIMPLE_CARD.ljust(80)
+    + b"BITPIX  =                    8 / array data type".ljust(80)
+    + b"NAXIS   =                    0 / number of array dimensions".ljust(80)
+    + _EXTEND_CARD.ljust(80)
+    + b"END".ljust(80)
+)
+_EMPTY_PRIMARY = _EMPTY_PRIMARY + b" " * ((-len(_EMPTY_PRIMARY)) % 2880)
+
+
+def _hdu_kv(cards):
+    return {_card_key(c): _card_value(c)
+            for c in cards if len(c) >= 10 and c[8:10] == b"= "}
+
+
+def _is_compressed_hdu(cards):
+    """True for a tiled/compressed image stored as a BINTABLE (a .fz frame).
+
+    Such an HDU's real pixels live behind ZIMAGE/ZNAXIS*, and BITPIX/NAXIS in
+    its own header describe the *table*. Rewriting it as a primary image header
+    would turn a compressed frame into 8x96 bytes of garbage, so it is copied
+    whole and only preceded by an empty primary.
+    """
+    kv = _hdu_kv(cards)
+    return (kv.get("XTENSION", "").startswith("BINTABLE")
+            and (kv.get("ZIMAGE", "").strip("' ").upper().startswith("T")
+                 or "ZCMPTYPE" in kv))
+
+
+def _fits_primary_header(cards):
+    """Rewrite an image-extension header as a primary HDU (first frame of a subset)."""
+    out = []
+    for card in cards:
+        if _card_key(card) in ("XTENSION", "PCOUNT", "GCOUNT", "CHECKSUM", "DATASUM"):
+            continue
+        out.append(card)
+    out.insert(0, _SIMPLE_CARD.ljust(80))
+    if not any(_card_key(c) == "EXTEND" for c in out):
+        at = 1
+        while at < len(out) and _card_key(out[at]) in (
+                "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "NAXIS4"):
+            at += 1
+        out.insert(at, _EXTEND_CARD.ljust(80))
+    hdr = b"".join(out) + b"END".ljust(80)
+    return hdr + b" " * ((-len(hdr)) % 2880)
+
+
+def _write_fitseq_subset(src_path, dst_path, frames):
+    """Copy selected HDUs of a FITSEQ cube into a new, valid FITSEQ file."""
+    hdus = _fits_image_hdus(src_path)
+    if not hdus:
+        raise ValueError("FITSEQ 里找不到图像 HDU")
+    for i in frames:
+        if not (0 <= i < len(hdus)):
+            raise ValueError(f"帧索引 {i} 超出 FITSEQ 范围（共 {len(hdus)} 帧）")
+    tmp = dst_path + ".part"
+    with open(src_path, "rb") as fi, open(tmp, "wb") as fo:
+        for k, i in enumerate(frames):
+            start, hdr_end, end, cards = hdus[i]
+            if k == 0 and i != 0:
+                if _is_compressed_hdu(cards):
+                    fo.write(_EMPTY_PRIMARY)
+                    _copy_range(fi, fo, start, end - start)
+                else:
+                    fo.write(_fits_primary_header(cards))
+                    _copy_range(fi, fo, hdr_end, end - hdr_end)
+            else:
+                _copy_range(fi, fo, start, end - start)
+    os.replace(tmp, dst_path)
+
+
+def _write_ser_subset(src_path, dst_path, frames):
+    """Copy selected raw frames of a SER file into a new SER file."""
+    size = os.path.getsize(src_path)
+    if size < 178:
+        raise ValueError("SER 文件头不完整")
+    with open(src_path, "rb") as fi:
+        hdr = bytearray(fi.read(178))
+        try:
+            _lu, color, _endian, width, height, depth, count = struct.unpack_from("<7i", hdr, 14)
+        except struct.error:
+            raise ValueError("SER 文件头无效") from None
+        if width <= 0 or height <= 0 or depth not in (8, 16) or count <= 0:
+            raise ValueError("SER 头字段无效")
+        planes = 3 if color in (100, 101) else 1
+        frame_size = width * height * planes * (depth // 8)
+        base = 178 + frame_size * count
+        if size < base:
+            raise ValueError("SER 文件不完整")
+        has_ts = size >= base + 8 * count
+        for i in frames:
+            if not (0 <= i < count):
+                raise ValueError(f"帧索引 {i} 超出 SER 范围（共 {count} 帧）")
+        struct.pack_into("<i", hdr, 38, len(frames))
+        tmp = dst_path + ".part"
+        with open(tmp, "wb") as fo:
+            fo.write(hdr)
+            for i in frames:
+                _copy_range(fi, fo, 178 + frame_size * i, frame_size)
+            if has_ts:
+                for i in frames:
+                    _copy_range(fi, fo, base + 8 * i, 8)
+        os.replace(tmp, dst_path)
+
+
+def create_subset_sequence(info, paths_by_index, frames, prefix, workdir, status=None):
+    """Create <prefix><original> holding only `frames` (0-based, ascending).
+
+    Returns (new_name, directory). Raises RuntimeError with a readable reason.
+    """
+    kind = info.get("type")
+    if kind not in (SEQ_REGULAR, SEQ_SER, SEQ_FITSEQ):
+        raise RuntimeError("当前序列类型不支持新建序列")
+    base = _seq_base_name(info.get("seqname") or "")
+    if not base:
+        raise RuntimeError("读不到当前序列名")
+    name = prefix + base
+    frames = sorted(int(i) for i in frames)
+    n = len(frames)
+    if n < 2:
+        raise RuntimeError("Siril 序列至少需要 2 帧，无法新建序列")
+    if kind == SEQ_REGULAR:
+        if not paths_by_index:
+            raise RuntimeError("读不到序列帧文件名")
+        try:
+            src_files = [paths_by_index[i] for i in frames]
+        except KeyError:
+            raise RuntimeError("序列帧文件名不完整，无法新建序列") from None
+        directory = os.path.dirname(os.path.abspath(src_files[0]))
+        fixed = int(info.get("fixed") or 0)
+        _tail, ext = _frame_suffix(os.path.basename(src_files[0]), base)
+        _remove_prefixed_outputs(directory, name, kind, ext)
+        filenums = []
+        for k, src in enumerate(src_files):
+            if status and (k % 10 == 0 or k == n - 1):
+                status(f"正在写入新序列 {name}：{k + 1}/{n}")
+            bn = os.path.basename(src)
+            tail, _e = _frame_suffix(bn, base)
+            if not tail:
+                raise RuntimeError(f"无法从文件名解析帧号：{bn}")
+            filenum = int(tail)
+            filenums.append(filenum)
+            # Siril names the copy <prefix><seqname><number><ext>, not
+            # <prefix><original file name>: the two only differ when the source
+            # files were not produced by Siril's own converter.
+            dst = os.path.join(directory, f"{prefix}{base}{filenum:0{fixed}d}{ext}")
+            # A real copy, not a hard link: Siril's `save` writes back to the
+            # frame's own file name, and a hard link would silently overwrite
+            # the original light frame along with it.
+            shutil.copyfile(src, dst)
+        _write_seq_file(os.path.join(directory, name + ".seq"), name, kind, n,
+                        fixed=fixed, beg=filenums[0], filenums=filenums,
+                        fz=bool(info.get("fz")), layers=int(info.get("layers") or 0),
+                        seqname=_seq_sname(name, directory, workdir))
+        return name, directory
+    src = _locate_container(info.get("seqname") or base, workdir, kind)
+    if src is None:
+        raise RuntimeError(f"找不到原序列文件：{base}")
+    directory = os.path.dirname(os.path.abspath(src))
+    if kind == SEQ_FITSEQ:
+        # keep the original container's extension (.fit / .fits / *.fz ...)
+        ext = os.path.basename(src)[len(base):].lower()
+        if ext not in _FITSEQ_EXTS:
+            ext = ".fits.fz" if info.get("fz") else ".fit"
+    else:
+        ext = ".ser"
+    dst = os.path.join(directory, name + ext)
+    if status:
+        status(f"正在写入新序列 {name}（{'FITSEQ' if kind == SEQ_FITSEQ else 'SER'}）…")
+    _remove_prefixed_outputs(directory, name, kind, ext)
+    if kind == SEQ_FITSEQ:
+        _write_fitseq_subset(src, dst, frames)
+    else:
+        _write_ser_subset(src, dst, frames)
+    _write_seq_file(os.path.join(directory, name + ".seq"), name, kind, n,
+                    fz=bool(info.get("fz")), layers=int(info.get("layers") or 0),
+                    seqname=_seq_sname(name, directory, workdir))
+    return name, directory
+
+
+# --------------------------------------------------------------------- result cache
+# A scan of 600 frames takes minutes, so its result is kept next to the data
+# as one <name>.smm file. Nothing is written until the user exports; a result
+# that was only looked at stays in memory. The file is bound to its target by
+# name (sequence name, or the single frame's name without extension) and by a
+# signature of the frames, so a cache is never reused on data that has changed
+# since it was written.
+
+SMM_EXT = ".smm"
+SMM_FORMAT = 1
+
+
+def smm_name_for(kind, label, path=None):
+    """The .smm file stem for a target: the sequence name or the frame's stem.
+
+    `label` is Target.label: a sequence's base name, or a single image's file
+    name. For FITS sequences the per-frame files carry the sequence name, for
+    FITSEQ / SER the container does, so one stem covers all three.
+    """
+    if kind == "sequence" or not path:
+        return _seq_base_name(label or "")
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _file_signature(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [int(st.st_size), int(st.st_mtime)]
+
+
+def smm_path(directory, stem):
+    return os.path.join(directory, stem + SMM_EXT) if directory and stem else None
+
+
+def write_smm(path, kind, label, directory, files, frame_cands, params, meta=None):
+    """Write the cache. `files` maps frame index -> file name or None (pixel
+    mode); `frame_cands` maps frame index -> the frame's candidate list."""
+    frames = {}
+    for i, cands in frame_cands.items():
+        if not cands:
+            continue
+        key = str(int(i))
+        frames[key] = dict(file=files.get(i), cands=cands)
+    doc = dict(format=SMM_FORMAT,
+               plugin_version=VERSION,
+               target=dict(kind=kind, label=label, directory=directory,
+                           count=len(files), files={str(i): f for i, f in files.items()}),
+               signature={str(i): (_file_signature(f) if f else None)
+                          for i, f in files.items()},
+               params=dataclasses.asdict(params),
+               meta=meta or {},
+               frames=frames)
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+    return path
+
+
+def read_smm(path):
+    """The parsed cache, or None with the reason: returns (doc, None) or
+    (None, reason)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as e:
+        return None, f"读取失败：{e}"
+    if not isinstance(doc, dict) or doc.get("format") != SMM_FORMAT:
+        return None, "文件格式不是本插件的 .smm，或不兼容当前版本"
+    for key in ("target", "signature", "frames"):
+        if not isinstance(doc.get(key), dict):
+            return None, f"缺少 {key} 段"
+    return doc, None
+
+
+def smm_signature_ok(doc, files):
+    """(ok, reason). Every frame that was scanned from disk must still be the
+    same file; a frame set that no longer matches is a different target."""
+    sig = doc.get("signature") or {}
+    old = {int(k): v for k, v in sig.items()}
+    if set(old) != {i for i in files}:
+        return False, "帧的数量或编号与缓存不一致"
+    for i, f in files.items():
+        was = old.get(i)
+        if was is None and f is None:
+            continue
+        now = _file_signature(f) if f else None
+        if now != was:
+            name = os.path.basename(f) if f else f"frame {i}"
+            return False, f"{name} 在缓存生成后被改动过"
+    return True, None
+
+
+def find_smm(directory, stems):
+    """The first existing .smm for one of `stems` in `directory`, else None."""
+    if not directory or not os.path.isdir(directory):
+        return None
+    try:
+        have = {name.lower(): name for name in os.listdir(directory)}
+    except OSError:
+        return None
+    for stem in stems:
+        if not stem:
+            continue
+        hit = have.get((stem + SMM_EXT).lower())
+        if hit:
+            return os.path.join(directory, hit)
+    return None
+
+
+def list_smm(directory, stems):
+    """Every .smm in `directory` bound to one of `stems` (for the clear button)."""
+    if not directory or not os.path.isdir(directory):
+        return []
+    want = {(s + SMM_EXT).lower() for s in stems if s}
+    try:
+        return [os.path.join(directory, n) for n in sorted(os.listdir(directory))
+                if n.lower() in want]
+    except OSError:
+        return []
 
 
 # --------------------------------------------------------------------------- scan
@@ -401,7 +978,6 @@ class Plugin:
         self.root = root
         self.root.title("Meteor Scan")
         self.root.resizable(True, True)
-        self.root.minsize(720, 540)
         self.siril = None
         # Siril launches the script with its working directory as the process
         # cwd. Everything we write goes there and nowhere else.
@@ -414,6 +990,21 @@ class Plugin:
         self.warned: list[str] = []
         self.busy = False
         self._scan_total = 0
+        # the in-memory result of the last scan or loaded cache (see "result cache")
+        self._results: dict[int, dict] = {}
+        self._files: dict[int, str | None] = {}
+        self._target_kind = None          # 'sequence' | 'image'
+        self._target_label = ""
+        self._target_dir = None           # where its .smm goes
+        self._from_cache = False          # the table currently shows a loaded .smm
+        self._cache_file = None           # the .smm found for the current target
+        self._cache_note = ""
+        self._cache_stale = ""            # why a .smm was not used, if one was found
+        self._cache_stems_now = []
+        self._last_is_seq, self._last_fn = False, None
+        # a click on a row of a frame Siril is not showing: filled in when the
+        # user gets there (see _pending_goto)
+        self._pending_goto = None
 
         if HAVE_SIRIL:
             # SirilInterface() itself raises when launched outside Siril (MY_PIPE
@@ -431,6 +1022,12 @@ class Plugin:
 
         self.create_widgets()
         self.root.after(120, self._poll)
+        if self.siril is not None:
+            # Read what Siril has open once, so the window opens knowing its
+            # target (and whether a .smm is waiting) instead of saying 自动
+            # until the user presses 刷新. Same worker as the button; it never
+            # installs OpenCV.
+            self.root.after(200, self.refresh_target)
 
     # -- layout ------------------------------------------------------------
 
@@ -471,7 +1068,8 @@ class Plugin:
                                       command=self.refresh_target)
         self.btn_refresh.pack(side="left")
         UI.Tooltip(self.btn_refresh,
-                   "读取 Siril 当前打开的图像。序列也只显示屏幕上这一帧，不展开整个序列")
+                   "重新读取 Siril 当前打开的图像或序列，并查看旁边有没有 .smm 检测结果缓存。"
+                   "序列也只显示屏幕上这一帧，不展开整个序列")
 
         # -- parameters -----------------------------------------------------
         card = ttk.LabelFrame(wrap, text="检测参数", style="Card.TLabelframe",
@@ -481,7 +1079,7 @@ class Plugin:
 
         self.vars = {}
         self._param_row(card, 0, "minlen", "最短长度 px", 32, 2048, 192, 4, "{:.0f}")
-        self._param_row(card, 1, "snr", "亮度（积分 SNR）", 20, 200, 45, 1, "{:.0f}")
+        self._param_row(card, 1, "snr", "积分 SNR", 20, 200, 45, 1, "{:.0f}")
         self._param_row(card, 2, "sag", "最大弯曲 %", 0.5, 8.0, 3.0, 0.1, "{:.1f}")
         self._shift_user = False       # set once the user moves the slider; auto-fill stops then
         self._shift_auto = None        # (drift, suggested, note) from the FITS header, if any
@@ -511,8 +1109,8 @@ class Plugin:
         row4 = tk.Frame(card, bg=bg)
         row4.grid(row=4, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 0))
         self.var_sens = tk.StringVar(value="Hough")
-        self.cmb_sens = ttk.Combobox(row4, textvariable=self.var_sens, state="readonly",
-                                     width=12, values=("Hough", "Radon"))
+        self.cmb_sens = UI.Select(row4, ("Hough", "Radon"), variable=self.var_sens,
+                                  width=112)
         self.cmb_sens.pack(side="left")
         UI.Tooltip(self.cmb_sens,
                    "Hough：默认，渐进概率霍夫变换（3σ 播种，低误报，适合含地景或亮星画面）\n"
@@ -520,8 +1118,8 @@ class Plugin:
 
         tk.Label(row4, text="背景插值", bg=bg, fg=fg).pack(side="left", padx=(24, 8))
         self.var_interp = tk.StringVar(value=INTERP_LABELS[0])
-        self.cmb_interp = ttk.Combobox(row4, textvariable=self.var_interp, state="readonly",
-                                       width=22, values=INTERP_LABELS)
+        self.cmb_interp = UI.Select(row4, INTERP_LABELS, variable=self.var_interp,
+                                    width=216)
         self.cmb_interp.pack(side="left")
         UI.Tooltip(self.cmb_interp,
                    "背景建模（块网格 DBE）的上采样插值方法：\n"
@@ -540,9 +1138,22 @@ class Plugin:
                                     command=self._on_mode_change)
         self.chk_mode.pack(side="left")
         _seq_tip = ("相邻帧两阶段时序过滤：先剔除静止地景/固定亮线（含赤道仪跟踪引起的地景平移，"
-                    "见「地景平移 px」），再剔除沿拟合弧线连续移动的卫星或飞机。")
+                    "见“地景平移 px”），再剔除沿拟合弧线连续移动的卫星或飞机。")
         UI.Tooltip(self.chk_mode.lbl, _seq_tip)
         UI.Tooltip(self.chk_mode.box, _seq_tip)
+
+        # Siril's apply-to-sequence dialogs pair the checkbox with a sequence
+        # prefix entry; shown only while 应用到序列 is checked.
+        self.seq_prefix_frame = tk.Frame(row5, bg=bg)
+        tk.Label(self.seq_prefix_frame, text="序列前缀", bg=bg, fg=dim,
+                 font=(fam, 9)).pack(side="left")
+        self.var_prefix = tk.StringVar(value="meteor_")
+        self.ent_prefix = ttk.Entry(self.seq_prefix_frame, textvariable=self.var_prefix,
+                                    width=12, font=(fam, 9))
+        self.ent_prefix.pack(side="left", padx=(8, 0))
+        _prefix_tip = ("新序列名 = 前缀 + 原序列名。通过检测（含流星）的帧会按原顺序写进这个新序列，"
+                       "类型与原序列一致（FITS 图像 / FITSEQ / SER）。")
+        UI.Tooltip(self.ent_prefix, _prefix_tip)
 
         # -- selection toolbar, Siril frame-list style ----------------------
         tbar = tk.Frame(wrap, bg=bg)
@@ -564,7 +1175,7 @@ class Plugin:
                                          style="Icon.TButton",
                                          command=self._toggle_selected)
         self.btn_sel_toggle.pack(side="left", padx=(4, 0))
-        UI.Tooltip(self.btn_sel_toggle, "把选中的行在「勾选 / 不勾选」之间切换")
+        UI.Tooltip(self.btn_sel_toggle, "把选中的行在“勾选 / 不勾选”之间切换")
 
         self.var_show_removed = tk.BooleanVar(value=True)
         self.chk_show_removed = UI.CheckBox(tbar, "显示剔除项",
@@ -604,7 +1215,7 @@ class Plugin:
         # 754 px here pushed the plugin to 805 px against its 720 px minimum, so
         # "file" - the only stretch column - asks for 120 px and grows into
         # whatever the window has to spare once it is open.
-        for c, t, w, anchor in (("frame", "帧", 50, "center"),
+        for c, t, w, anchor in (("frame", "所在帧", 56, "center"),
                                 ("file", "文件", 120, "w"),
                                 ("len", "长度 px", 76, "e"),
                                 ("ang", "角度", 54, "e"),
@@ -622,8 +1233,8 @@ class Plugin:
         self.tree.configure(yscrollcommand=self.vsb.set)
 
         self.tree.tag_configure("seq", foreground=UI.REMOVED)
-        self.tree.bind("<Double-1>", lambda _e: self.open_selected())
-        # single click on the check column toggles the keep mark
+        # a click on the check column toggles the keep mark, on any other
+        # column it shows that meteor in Siril (_on_tree_click)
         self.tree.bind("<Button-1>", self._on_tree_click)
 
         # -- status ---------------------------------------------------------
@@ -631,32 +1242,60 @@ class Plugin:
         st.grid(row=6, column=0, sticky="ew", pady=(6, 0))
         st.columnconfigure(0, weight=1)
         self.lbl_status = tk.Label(st, text="就绪", bg=bg, fg=dim, font=(fam, 8),
-                                   anchor="w")
-        self.lbl_status.grid(row=0, column=0, sticky="w")
+                                   anchor="w", justify="left")
+        # Without a wraplength a long status (a stale-cache reason plus the
+        # scan summary) makes the label as wide as its text, and the window's
+        # requested width follows it past the 720 px minimum. It is wrapped
+        # to the row's actual width instead (_on_status_resize).
+        self.lbl_status.grid(row=0, column=0, sticky="ew")
+        st.bind("<Configure>", self._on_status_resize, add="+")
         self.bar = UI.LineBar(st, width=220, height=4)
         self.bar.grid(row=0, column=1, sticky="e", padx=(12, 0))
 
         # -- bottom actions -------------------------------------------------
+        # One row, six buttons, and the window's minimum is 720 px: the row
+        # has to fit into that. Small.TButton and short labels keep it near
+        # 600 px; with the regular style and the long labels it asked for
+        # 744 px and pushed the plugin past its own minimum.
         bot = tk.Frame(wrap, bg=bg)
         bot.grid(row=7, column=0, sticky="ew", pady=(8, 0))
         bot.columnconfigure(4, weight=1)
 
         self.btn_stop = ttk.Button(bot, text="停止", command=self.stop_scan,
-                                   state="disabled", width=8)
+                                   state="disabled", style="Small.TButton", width=6)
         self.btn_stop.grid(row=0, column=0, sticky="w")
         self.btn_overlay = ttk.Button(bot, text="叠加勾选候选", command=self.overlay_all,
-                                      width=13)
-        self.btn_overlay.grid(row=0, column=1, sticky="w", padx=(8, 0))
+                                      style="Small.TButton")
+        self.btn_overlay.grid(row=0, column=1, sticky="w", padx=(6, 0))
         self.btn_open = ttk.Button(bot, text="在 Siril 中打开所选",
-                                   command=self.open_selected)
-        self.btn_open.grid(row=0, column=2, sticky="w", padx=(8, 0))
+                                   command=self.open_selected, style="Small.TButton")
+        UI.Tooltip(self.btn_open,
+                   "在 Siril 主视口框出所选候选（点击列表任意一行即可）。\n"
+                   "序列里不在当前帧的候选，切到那一帧后框会自动画出")
+        self.btn_open.grid(row=0, column=2, sticky="w", padx=(6, 0))
+        self.btn_clear_cache = ttk.Button(bot, text="清理缓存",
+                                          command=self.clear_cache,
+                                          style="Small.TButton")
+        self.btn_clear_cache.grid(row=0, column=3, sticky="w", padx=(6, 0))
+        UI.Tooltip(self.btn_clear_cache,
+                   "删除该序列（或该单帧）同目录下的 .smm 检测结果文件。\n"
+                   "下次扫描会重新检测；没有导出过就没有缓存，按钮是灰的")
+        self.btn_export_seq = ttk.Button(bot, text="导出到序列",
+                                         command=self.export_to_sequence,
+                                         state="disabled", style="Small.TButton")
+        self.btn_export_seq.grid(row=0, column=5, sticky="e", padx=(0, 6))
+        UI.Tooltip(self.btn_export_seq,
+                   "把勾选的帧整理成一个新序列（前缀 + 原序列名，类型与原序列一致），\n"
+                   "并把本次检测结果存为同目录下的 <原序列名>.smm。\n"
+                   "需要勾选“应用到序列”并先完成扫描")
         self.btn_scan = ttk.Button(bot, text="开始扫描", style="Primary.TButton",
-                                   command=self.start_scan, width=14)
-        self.btn_scan.grid(row=0, column=5, sticky="e")
+                                   command=self.start_scan)
+        self.btn_scan.grid(row=0, column=6, sticky="e")
         if not HAVE_SIRIL or self.siril is None:
             # no IPC, nothing to draw on
             self.btn_open.configure(state="disabled")
             self.btn_overlay.configure(state="disabled")
+        self._update_export_state()
 
     # -- small layout helpers ---------------------------------------------
 
@@ -669,6 +1308,10 @@ class Plugin:
 
     def _set_status(self, text):
         self.lbl_status.configure(text=text)
+
+    def _on_status_resize(self, event):
+        # wrap to the space left of the progress bar, not to the whole row
+        self.lbl_status.configure(wraplength=max(200, event.width - 240))
 
     @staticmethod
     def _short(text, n=76):
@@ -706,6 +1349,7 @@ class Plugin:
 
     def _on_target(self, is_seq, fn, shift_hint=None):
         self._shift_auto = shift_hint
+        self._last_is_seq, self._last_fn = is_seq, fn
         if fn:
             self.lbl_target.configure(text=self._short(os.path.basename(fn)), fg=UI.FG)
             self._set_status(f"Siril 当前打开的是{'序列' if is_seq else '单帧图像'}")
@@ -720,6 +1364,10 @@ class Plugin:
         else:
             self.lbl_target.configure(text="未打开图像", fg=UI.DIM)
             self._set_status("Siril 未打开图像或序列")
+        self._refresh_cache_state()
+        if self._cache_note:
+            self._set_status(f"{self.lbl_status.cget('text')}；{self._cache_note}，"
+                             f"扫描时直接载入")
 
     def _siril_wd(self):
         """Where exports go: Siril's working directory."""
@@ -727,6 +1375,76 @@ class Plugin:
         if wd and os.path.isdir(wd) and os.access(wd, os.W_OK):
             return wd
         return None
+
+    # -- result cache -------------------------------------------------------
+    # The result of the last scan lives here, in memory, until it is exported:
+    # self._results maps frame index -> the frame's result dict (what scan_one /
+    # scan_frame_array returned, with the sequence filter's marks on the
+    # candidates), self._files maps frame index -> file name or None. Together
+    # they are what the .smm is written from and what a loaded .smm becomes.
+
+    def _cache_dir(self, kind, fn=None):
+        """The folder the frames of the current target live in, or None.
+
+        Any frame of a FITS sequence sits in the sequence's folder, so the
+        current frame's is enough; a single-file sequence (FITSEQ / SER) is
+        found by its container. Siril's working directory is the last resort,
+        for pixel data that has no file behind it.
+        """
+        if fn and os.path.isabs(fn):
+            d = os.path.dirname(fn)
+            if os.path.isdir(d):
+                return d
+        if self.siril is not None and kind == "sequence":
+            info = _seq_info(self.siril)
+            if info is not None:
+                cont = _locate_container(info.get("seqname") or "", self._siril_wd(),
+                                         info.get("type"))
+                if cont:
+                    return os.path.dirname(cont)
+        return self._siril_wd()
+
+    def _cache_stems(self, kind, fn=None):
+        """Every .smm stem the current target could be cached under, best first."""
+        stems = []
+        if kind == "sequence" and self.siril is not None:
+            info = _seq_info(self.siril)
+            if info is not None:
+                base = _seq_base_name(info.get("seqname") or "")
+                if base:
+                    stems.append(base)
+        if fn:
+            stem = (_stem_of_frame(fn) if kind == "sequence"
+                    else os.path.splitext(os.path.basename(fn))[0])
+            if stem and stem not in stems:
+                stems.append(stem)
+        return stems
+
+    def _refresh_cache_state(self):
+        """After the target changed: is there a cached result for it on disk?"""
+        self._cache_file = None
+        self._cache_note = ""
+        fn = self._last_fn
+        kind = "sequence" if self._last_is_seq else "image"
+        if fn or kind == "sequence":
+            stems = self._cache_stems(kind, fn)
+            self._cache_stems_now = stems
+            hit = find_smm(self._cache_dir(kind, fn), stems)
+            if hit:
+                self._cache_file = hit
+                self._cache_note = f"已有缓存 {os.path.basename(hit)}"
+        else:
+            self._cache_stems_now = []
+        self._update_cache_button()
+
+    def _update_cache_button(self):
+        """The clear button only exists while there is something to clear."""
+        btn = getattr(self, "btn_clear_cache", None)
+        if btn is None:
+            return
+        n = len(list_smm(self._cache_dir("sequence" if self._last_is_seq else "image",
+                                        self._last_fn), self._cache_stems_now))
+        btn.configure(state="normal" if n else "disabled")
 
     def _sequence_open(self):
         return sequence_open(self.siril)
@@ -783,6 +1501,8 @@ class Plugin:
             messagebox.showwarning("Meteor Scan", "Siril 未加载序列")
             self.btn_scan.configure(state="normal")
             return
+        # The sequence prefix is checked when the sequence is exported, not
+        # here: a scan is useful on its own and must not be blocked by it.
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.failed.clear()
@@ -791,6 +1511,9 @@ class Plugin:
         self.busy = True
         self.cancel.clear()
         self._scan_total = 0
+        self._from_cache = False
+        self._cache_stale = ""
+        self._pending_goto = None
         self.btn_scan.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.bar.set(0.0)
@@ -818,6 +1541,28 @@ class Plugin:
             if target.kind == "sequence":
                 self.q.put(("status", "读取序列帧列表…"))
             use_ipc = not target.ensure_paths(self.siril, self._fn_progress, self.cancel)
+            files = ({i: None for i in target.frames} if use_ipc
+                     else {i: path for i, path in enumerate(target.paths)})
+            # The .smm stem comes from the target as it is NOW, not from the
+            # last refresh: the user may have loaded another sequence and
+            # clicked scan without refreshing first. Same rule as
+            # _cache_stems(), so a scan and a refresh agree on the file name.
+            first = next((p for p in files.values() if p), None)
+            stems = []
+            if target.kind == "sequence" and target.label:
+                stems.append(_seq_base_name(target.label))
+            if first:
+                stem = (_stem_of_frame(first) if target.kind == "sequence"
+                        else os.path.splitext(os.path.basename(first))[0])
+                if stem and stem not in stems:
+                    stems.append(stem)
+            self.q.put(("scan_target", target.kind, target.label, files, stems))
+            # A result cached for this target, with every frame still the same
+            # file it was scanned from, is the result: no second detection.
+            cached = self._try_cache(target, files, seq_mode, stems)
+            if cached is not None:
+                self.q.put(("cached", cached))
+                return
             if use_ipc:
                 if self.siril is None:
                     raise RuntimeError("没有可读的文件列表，且未连接 Siril")
@@ -850,12 +1595,44 @@ class Plugin:
                 try:
                     self._filter(results, p, target)
                     self.q.put(("filtered", results))
+                    done = len(results)
                 except Exception as e:          # noqa: BLE001 - keep the raw rows
                     self.q.put(("status", f"序列过滤失败：{e}"))
         except Exception:                       # noqa: BLE001
             self.q.put(("error", traceback.format_exc()))
         else:
             self.q.put(("done", done))
+
+    def _try_cache(self, target, files, seq_mode, stems):
+        """The .smm for this target if there is one and it still matches.
+
+        Returns (path, doc) or None. Only the worker thread calls this, after
+        the frame list is known: the signature names every file, so the check
+        is exact rather than a guess from the sequence name alone.
+        """
+        if not stems:
+            return None
+        first = next((f for f in files.values() if f), None)
+        directory = (os.path.dirname(os.path.abspath(first)) if first
+                     else self._cache_dir(target.kind))
+        path = find_smm(directory, stems)
+        if path is None:
+            return None
+        doc, why = read_smm(path)
+        if doc is None:
+            self._cache_stale = f"缓存 {os.path.basename(path)} 不可用（{why}）"
+            return None
+        ok, why = smm_signature_ok(doc, files)
+        if not ok:
+            self._cache_stale = f"缓存 {os.path.basename(path)} 已过期（{why}）"
+            return None
+        if seq_mode and not (doc.get("meta") or {}).get("seq_mode"):
+            # Made frame by frame only. The sequence filter needs the residuals,
+            # which are not in the file, so with 应用到序列 on it has to run
+            # again; the rows are then all unmarked and kept by default.
+            self._cache_stale = f"缓存 {os.path.basename(path)} 未经序列过滤"
+            return None
+        return path, doc
 
     def _fn_progress(self, a, b):
         self.q.put(("status", f"读取帧列表 {a}/{b}"))
@@ -896,6 +1673,10 @@ class Plugin:
             self.var_mode.set(False)
             messagebox.showwarning("Meteor Scan", "Siril 未加载序列")
             return
+        if self.var_mode.get():
+            self.seq_prefix_frame.pack(side="left", padx=(24, 0))
+        else:
+            self.seq_prefix_frame.pack_forget()
         # the mode only matters once results exist: a finished scan cannot be
         # re-filtered without the residuals, so tell the user to rescan.
         if self.rows:
@@ -903,7 +1684,9 @@ class Plugin:
         elif self.var_mode.get():
             px = float(self.vars["shift"].get())
             extra = f"，地景平移 ±{px:.0f} px" if px > 0 else ""
-            self._set_status(f"已启用序列过滤{extra}")
+            self._set_status(f"已启用序列过滤{extra}；扫描后用“导出到序列”"
+                             f"生成 {self.var_prefix.get().strip()}…")
+        self._update_export_state()
 
     def _poll(self):
         try:
@@ -912,6 +1695,7 @@ class Plugin:
                 kind = msg[0]
                 if kind == "row":
                     _, i, r, done = msg
+                    self._results[i] = r
                     self._add_rows(i, r)
                     self.bar.set(done / max(self._scan_total or done, 1))
                 elif kind == "total":
@@ -920,6 +1704,13 @@ class Plugin:
                     self._set_status(f"扫描 {msg[1]} 帧…")
                 elif kind == "target":
                     self._on_target(msg[1], msg[2], msg[3] if len(msg) > 3 else None)
+                elif kind == "scan_target":
+                    _, tkind, label, files, stems = msg
+                    self._target_kind, self._target_label = tkind, label
+                    self._files = files
+                    self._target_dir = self._cache_dir(tkind, self._last_fn)
+                    # what the .smm of this target is called, for writing it
+                    self._cache_stems_now = stems or self._cache_stems(tkind, self._last_fn)
                 elif kind == "status":
                     self._set_status(msg[1])
                 elif kind == "alert":
@@ -928,19 +1719,65 @@ class Plugin:
                     self._aborted()
                 elif kind == "filtered":
                     self._rebuild(msg[1])
+                elif kind == "cached":
+                    self._loaded_cache(msg[1])
                 elif kind == "done":
                     self._finished(msg[1])
+                elif kind == "seq_done":
+                    _, name, n_frames, loaded = msg
+                    self.busy = False
+                    self.btn_scan.configure(state="normal")
+                    base = getattr(self, "_last_finish_msg", "")
+                    tail = f"已新建序列 {name}（{n_frames} 帧{'，已加载' if loaded else ''}）"
+                    smm = self._write_smm()
+                    if smm:
+                        tail += f"，检测结果存为 {os.path.basename(smm)}"
+                    self._set_status(f"{base}；{tail}" if base else tail)
+                    self._update_export_state()
+                elif kind == "seq_error":
+                    self.busy = False
+                    self.btn_scan.configure(state="normal")
+                    messagebox.showerror("Meteor Scan", f"导出到序列失败：\n{msg[1]}")
+                    base = getattr(self, "_last_finish_msg", "")
+                    self._set_status(f"{base}；导出到序列失败" if base else "导出到序列失败")
                 elif kind == "error":
                     self._failed(msg[1])
         except queue.Empty:
             pass
         except tk.TclError:                 # window closed mid-scan
             return
+        self._check_pending_goto()
         try:
             self._update_count()
             self.root.after(90, self._poll)
         except tk.TclError:
             return
+
+    def _loaded_cache(self, payload):
+        """The scan found a .smm for this target: show it, skip the detection."""
+        path, doc = payload
+        self._target_dir = os.path.dirname(path)
+        results = {}
+        for key, fr in doc["frames"].items():
+            cands = fr.get("cands") or []
+            if cands:
+                results[int(key)] = dict(path=fr.get("file"), candidates=cands)
+        meta = doc.get("meta") or {}
+        self._rebuild(results)
+        self._from_cache = True
+        self.busy = False
+        self.btn_scan.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self.bar.set(1.0)
+        self._last_finish_msg = self._finish_status()
+        self._cache_file = path
+        msg = f"已加载缓存 {os.path.basename(path)}，未重新检测；{self._last_finish_msg}"
+        if meta.get("seq_mode") and not self.var_mode.get():
+            # the marks in the file came from the sequence filter; it only
+            # makes sense with the mode on, but switching it is the user's call
+            msg += "（缓存来自序列过滤，勾选“应用到序列”后可导出）"
+        self._set_status(msg)
+        self._update_export_state()
 
     def _finished(self, done):
         self.busy = False
@@ -949,8 +1786,117 @@ class Plugin:
         self.bar.set(1.0)
         if self.cancel.is_set():
             self._set_status(f"已停止（停在 {done} 帧，结果保留）")
+        else:
+            self._last_finish_msg = self._finish_status()
+        self._update_export_state()
+
+    def _update_export_state(self):
+        """Export to sequence needs the mode on and a scanned, unfiltered-free table."""
+        btn = getattr(self, "btn_export_seq", None)
+        if btn is None:
             return
-        self._finish_status()
+        ok = bool(self.var_mode.get()) and not self.busy and bool(self._results)
+        btn.configure(state="normal" if ok else "disabled")
+
+    def export_to_sequence(self):
+        """应用到序列: copy the meteor-passing frames into <prefix><original>
+        and keep this scan's result as <original>.smm next to it."""
+        if self.busy:
+            return
+        if not self.var_mode.get() or self.siril is None:
+            return
+        if self._target_kind != "sequence":
+            messagebox.showwarning("Meteor Scan", "当前结果不是序列的，无法导出到序列")
+            return
+        prefix = self.var_prefix.get().strip()
+        err = valid_seq_prefix(prefix)
+        if err:
+            messagebox.showwarning("Meteor Scan", err)
+            self._set_status(err)
+            return
+        base_msg = getattr(self, "_last_finish_msg", "")
+        # a frame is in the new sequence when at least one of its rows is kept
+        frames = sorted({i for (i, c, path, item) in self.rows if self.keep.get(item)})
+        if not frames:
+            self._set_status(f"{base_msg}；没有勾选的帧，未新建序列" if base_msg else "没有勾选的帧")
+            return
+        if len(frames) < 2:
+            messagebox.showwarning(
+                "Meteor Scan",
+                "只有 1 帧有勾选的候选。Siril 序列至少需要 2 帧，无法新建序列。")
+            self._set_status(f"{base_msg}；帧不足 2 帧，未新建序列" if base_msg else
+                             "帧不足 2 帧，未新建序列")
+            return
+        info = _seq_info(self.siril)
+        if info is None:
+            self._set_status("读不到当前序列信息，未新建序列")
+            return
+        paths_by_index = {i: p for i, p in self._files.items() if p}
+        self.busy = True
+        self.btn_scan.configure(state="disabled")
+        self._set_status(f"正在创建新序列 {prefix + _seq_base_name(info.get('seqname') or '')}…")
+        threading.Thread(target=self._create_seq_worker, daemon=True,
+                         args=(info, paths_by_index, frames, prefix)).start()
+
+    def _create_seq_worker(self, info, paths_by_index, frames, prefix):
+        try:
+            name, directory = create_subset_sequence(
+                info, paths_by_index, frames, prefix, self.workdir,
+                status=lambda text: self.q.put(("status", text)))
+        except Exception as e:              # noqa: BLE001
+            self.q.put(("seq_error", str(e)))
+            return
+        loaded = False
+        try:
+            if self.siril is not None:
+                # set_seq()/readseqfile() take a path, so an absolute one loads
+                # even when the sequence landed outside Siril's working dir.
+                self.siril.cmd("load_seq",
+                               '"%s"' % os.path.join(directory, name + ".seq"))
+                loaded = True
+        except Exception:                   # noqa: BLE001 - the new sequence is valid regardless
+            loaded = False
+        # The .smm is written on the UI thread when seq_done arrives: it reads
+        # Tk variables and touches the clear button, which belong to that thread.
+        self.q.put(("seq_done", name, len(frames), loaded))
+
+    def _write_smm(self):
+        """Put the in-memory result next to the data as <name>.smm. Path or None.
+
+        Binds the result to the ORIGINAL sequence (the one that was scanned),
+        not to the subset just written: a subset has its own name and only a
+        few frames, and the cache exists so that opening the full sequence
+        again does not mean scanning it again.
+        """
+        try:
+            p = self.params()
+        except CoreUnavailable:
+            p = None
+        # Same stem the lookup in _try_cache() / _refresh_cache_state() uses,
+        # so what is written here is what the next scan finds.
+        stem = (self._cache_stems_now[0] if self._cache_stems_now
+                else smm_name_for(self._target_kind or "image", self._target_label,
+                                  next((f for f in self._files.values() if f), None)))
+        path = smm_path(self._target_dir, stem)
+        if not path:
+            return None
+        frame_cands = {i: r.get("candidates") or [] for i, r in self._results.items()}
+        meta = dict(seq_mode=bool(self.var_mode.get()),
+                    algorithm=self.var_sens.get(),
+                    min_len_px=float(self.vars["minlen"].get()),
+                    landscape_shift_px=float(self.vars["shift"].get()))
+        if p is None:
+            return None
+        try:
+            write_smm(path, self._target_kind, self._target_label,
+                      self._target_dir, self._files, frame_cands, p, meta)
+        except Exception as e:              # noqa: BLE001 - the sequence is done regardless
+            self._set_status(f"结果缓存写入失败：{e}")
+            return None
+        self._cache_file = path
+        self._from_cache = False
+        self._refresh_cache_state()
+        return path
 
     def _aborted(self):
         self.busy = False
@@ -968,6 +1914,7 @@ class Plugin:
     def _rebuild(self, results):
         """Re-populate the table after the sequence filter annotated the rows."""
         failed, warned = list(self.failed), list(self.warned)   # don't log twice
+        self._results = dict(results)
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.keep.clear()
@@ -988,7 +1935,11 @@ class Plugin:
             msg += f"；{len(self.failed)} 帧读取失败"
         if self.warned:
             msg += f"；{len(self.warned)} 帧是 8 位位图（噪声模型失配，仅供参考）"
+        if self._cache_stale:
+            # the reason scrolled past during the scan; it is why this took minutes
+            msg += f"；{self._cache_stale}，已重新检测"
         self._set_status(msg)
+        return msg
 
     def _add_rows(self, i, r):
         if r.get("warn"):
@@ -999,6 +1950,9 @@ class Plugin:
         if not r["candidates"]:
             return
         name = os.path.basename(r["path"]) if r.get("path") else f"frame {i}"
+        # Siril's frame list numbers frames from 1 (COLUMN_INDEX = index + 1),
+        # so the column says the same number the user sees in Siril.
+        where = str(i + 1) if self._target_kind == "sequence" else ""
         for c in r["candidates"]:
             ang = float(np.degrees(np.arctan2(c["y2"] - c["y1"], c["x2"] - c["x1"])) % 180)
             seq = c.get("seq") or ""
@@ -1006,7 +1960,7 @@ class Plugin:
             keep = not seq
             item = self.tree.insert("", "end",
                                     image=(self._chk_on if keep else self._chk_off),
-                                    values=(i, name, f"{c['length_px']:.0f}", f"{ang:.0f}",
+                                    values=(where, name, f"{c['length_px']:.0f}", f"{ang:.0f}",
                                             f"{c['med']:.1f}", f"{c['cont']:.2f}",
                                             f"{c.get('width', 0):.1f}", tag))
             self.keep[item] = keep
@@ -1026,13 +1980,20 @@ class Plugin:
     def _on_tree_click(self, event):
         if self.tree.identify_region(event.x, event.y) not in ("tree", "cell"):
             return
-        if self.tree.identify_column(event.x) != "#0":
-            return
         item = self.tree.identify_row(event.y)
-        if item and item in self.keep:
-            self.keep[item] = not self.keep[item]
-            self._mark_keep(item)
-            self._update_count()
+        if self.tree.identify_column(event.x) == "#0":
+            # the check column toggles the keep mark
+            if item and item in self.keep:
+                self.keep[item] = not self.keep[item]
+                self._mark_keep(item)
+                self._update_count()
+                self._update_export_state()
+            return
+        # any other column: show that meteor in Siril. A double click would
+        # trigger this twice; the second one finds the same frame and is a no-op.
+        if item:
+            self.tree.selection_set(item)
+            self.open_selected(item)
 
     def _set_all_keep(self, value):
         """True = all, False = none, None = only what the sequence filter kept."""
@@ -1137,6 +2098,13 @@ class Plugin:
             messagebox.showerror("Meteor Scan", f"导出失败：\n{e}")
             return
         self._set_status(f"已导出 {len(rows)} 条 -> {base} (+ .json)")
+        # The same export also saves the result as a .smm next to the frames:
+        # this is the only export a single image has, and without it a
+        # single-frame scan could never be cached.
+        smm = self._write_smm()
+        if smm:
+            self._set_status(f"{self.lbl_status.cget('text')}；检测结果存为 "
+                             f"{os.path.basename(smm)}")
 
     # -- overlay -----------------------------------------------------------
     # sirilpy exposes the display overlay: siril.overlay_add_polygon() draws on top of
@@ -1188,7 +2156,7 @@ class Plugin:
         return True
 
     def overlay_all(self):
-        """Mark every checked candidate of the first checked frame on Siril's overlay."""
+        """Draw the checked candidates of the frame on screen on Siril's overlay."""
         if self.siril is None or not self.rows:
             messagebox.showinfo("Meteor Scan", "先跑一次扫描")
             return
@@ -1196,24 +2164,65 @@ class Plugin:
         if not sel:
             messagebox.showinfo("Meteor Scan", "没有勾选任何候选")
             return
-        path = sel[0][2]
-        if not path or not os.path.isfile(path):
-            messagebox.showwarning("Meteor Scan", "找不到该帧文件")
-            return
-        cands = [c for (_, c, pth) in sel if pth == path]
         try:
-            cur = None
-            try:
-                cur = self.siril.get_image_filename()
-            except Exception:               # noqa: BLE001
+            if self._target_kind == "sequence" and self._sequence_open():
+                # same frame only: `load` would close the sequence (see open_selected)
+                info = _seq_info(self.siril)
+                cur = info["index"] if info is not None else -1
+                cands = [c for (i, c, _pth) in sel if i == cur]
+                if not cands:
+                    where = (f"第 {cur + 1} 帧" if cur >= 0
+                             else "一张不属于该序列的单图")
+                    frames = sorted({i + 1 for (i, _c, _p) in sel})
+                    self._set_status(f"Siril 当前显示{where}，勾选的候选在第 "
+                                     f"{'、'.join(map(str, frames))} 帧；"
+                                     f"点表格里那一行即可跳转")
+                    return
+            else:
+                path = sel[0][2]
+                if not path or not os.path.isfile(path):
+                    messagebox.showwarning("Meteor Scan", "找不到该帧文件")
+                    return
+                cands = [c for (_, c, pth) in sel if pth == path]
                 cur = None
-            if not (cur and os.path.normcase(os.path.abspath(cur))
-                    == os.path.normcase(os.path.abspath(path))):
-                self.siril.cmd("load", f'"{path}"')
+                try:
+                    cur = self.siril.get_image_filename()
+                except Exception:           # noqa: BLE001
+                    cur = None
+                if not (cur and os.path.normcase(os.path.abspath(cur))
+                        == os.path.normcase(os.path.abspath(path))):
+                    self.siril.cmd("load", f'"{path}"')
             if self._draw_candidates(cands):
                 self._set_status(f"已在 Siril 叠加层标出 {len(cands)} 条勾选候选（不写文件）")
         except Exception as e:              # noqa: BLE001
             messagebox.showerror("Meteor Scan", f"叠加失败：\n{e}")
+
+    def clear_cache(self):
+        """Delete the .smm files of the current target so the next scan is a
+        real one. Only those files are touched, and only after a confirmation
+        that lists them."""
+        if self.busy:
+            return
+        kind = "sequence" if self._last_is_seq else "image"
+        files = list_smm(self._cache_dir(kind, self._last_fn), self._cache_stems_now)
+        if not files:
+            self._set_status("没有可清理的缓存：这个目标还没有导出过检测结果")
+            return
+        msg = "删除下面的检测结果缓存？下次扫描会重新检测，序列和图像文件不受影响。\n\n"
+        msg += "\n".join(files)
+        if not messagebox.askyesno("Meteor Scan", msg):
+            return
+        gone, failed = 0, []
+        for f in files:
+            try:
+                os.remove(f)
+                gone += 1
+            except OSError as e:
+                failed.append(f"{os.path.basename(f)}: {e}")
+        self._refresh_cache_state()
+        if failed:
+            messagebox.showerror("Meteor Scan", "有缓存未能删除：\n" + "\n".join(failed))
+        self._set_status(f"已删除 {gone} 个缓存文件，下次扫描将重新检测")
 
     def stop_scan(self):
         self.cancel.set()
@@ -1221,15 +2230,51 @@ class Plugin:
 
     # -- actions -----------------------------------------------------------
 
-    def open_selected(self):
-        sel = self.tree.selection()
+    def _row_of(self, item):
+        return next((r for r in self.rows if r[3] == item), None)
+
+    def open_selected(self, item=None):
+        """Show the clicked row's meteor in Siril's main viewport.
+
+        A single image is loaded if it is not the one on screen. For a loaded
+        sequence that must not be done: Siril's `load` goes through
+        open_single_image(), which starts with close_sequence(), so every
+        frame of the sequence would be closed to show one of them. Siril 1.4.4
+        has no command that moves a loaded sequence to another frame either
+        (the frame slider calls seq_load_image() from inside the GUI), so when
+        the candidate is on a frame that is not on screen the jump is put on
+        hold until the user gets there with the slider; _check_pending_goto()
+        then draws the box the moment that frame appears.
+        """
+        sel = (item,) if item else self.tree.selection()
         if not sel or self.siril is None:
             return
-        item = sel[0]
-        row = next((r for r in self.rows if r[3] == item), None)
+        row = self._row_of(sel[0])
         if row is None:                      # tree and rows can drift apart mid-scan
             return
         i, cand, path, _ = row
+        self._pending_goto = None
+        if self._target_kind == "sequence" and self._sequence_open():
+            cur = _seq_info(self.siril)
+            cur = cur["index"] if cur is not None else -1
+            if cur == i:
+                try:
+                    self._mark_on_display(i, cand)
+                except Exception as e:      # noqa: BLE001
+                    messagebox.showerror("Meteor Scan", f"无法框选：\n{e}")
+                return
+            # not on screen: the user has to bring that frame up
+            self._pending_goto = (i, cand)
+            shown = f"第 {cur + 1} 帧" if cur >= 0 else "一张单图"
+            self._set_status(f"候选在第 {i + 1} 帧，Siril 当前是{shown}；"
+                             f"在 Siril 里切到第 {i + 1} 帧，框会自动画出")
+            try:
+                self.siril.log(f"Meteor Scan: candidate is in frame {i + 1}, "
+                               f"Siril shows {shown}. Switch to frame {i + 1} "
+                               f"in the frame slider or the frame list to see it.")
+            except Exception:               # noqa: BLE001
+                pass
+            return
         if path is None:
             messagebox.showinfo("Meteor Scan", "该帧没有对应文件，无法在 Siril 中打开")
             return
@@ -1237,17 +2282,33 @@ class Plugin:
             messagebox.showwarning("Meteor Scan", f"文件已不在这里：\n{path}")
             return
         try:
-            self._open_and_mark(path, cand)
+            self._open_and_mark(path, cand, i)
         except Exception as e:              # noqa: BLE001
             messagebox.showerror("Meteor Scan", f"无法打开：\n{e}\n\n{path}")
 
-    def _open_and_mark(self, path, cand):
-        """Load the frame if needed, then box the candidate so it shows up in Siril.
+    def _check_pending_goto(self):
+        """Called from _poll: has Siril reached the frame a click is waiting for?"""
+        pend = self._pending_goto
+        if not pend or self.siril is None:
+            return
+        i, cand = pend
+        try:
+            info = _seq_info(self.siril)
+        except Exception:                   # noqa: BLE001
+            return
+        if info is None:
+            self._pending_goto = None       # sequence closed: nothing to wait for
+            return
+        if info["index"] != i:
+            return
+        self._pending_goto = None
+        try:
+            self._mark_on_display(i, cand)
+        except Exception as e:              # noqa: BLE001
+            self._set_status(f"已在第 {i + 1} 帧，但框选失败：{e}")
 
-        Two things matter: the path must be quoted (sirilpy joins arguments without
-        quoting, so a path containing a space arrives as two arguments), and
-        boxselect takes top-down coordinates, the same as the detector.
-        """
+    def _open_and_mark(self, path, cand, i):
+        """Single image: load the file if it is not the one on screen, then mark."""
         cur = None
         try:
             cur = self.siril.get_image_filename()
@@ -1256,8 +2317,21 @@ class Plugin:
         same = bool(cur) and (os.path.normcase(os.path.abspath(cur))
                               == os.path.normcase(os.path.abspath(path)))
         if not same:
+            # The path must be quoted: sirilpy joins arguments without quoting,
+            # so a path containing a space would arrive as two arguments.
             self.siril.cmd("load", f'"{path}"')
+        self._mark_on_display(i, cand)
 
+    def _mark_on_display(self, i, cand):
+        """Box the candidate on whatever Siril is showing, which must already be
+        frame `i`, and draw the frame's kept candidates on the overlay.
+
+        boxselect takes top-down coordinates, the same as the detector. No y
+        flip: verified by cropping a candidate's own box with siril-cli, the
+        crop shows exactly that feature. (The earlier flip, copied from the
+        FITS CSV convention where findstar reports bottom-up, put the box at
+        the mirrored position.)
+        """
         try:
             hdr = self.siril.get_image_fits_header("dict") or {}
             h = int(hdr.get("NAXIS2", 0) or 0)
@@ -1272,10 +2346,6 @@ class Plugin:
         y1 = int(max(cand["y1"], cand["y2"])) + pad
         w = max(30, x1 - x0)
         hh = max(30, y1 - y0)
-        # No y flip: boxselect/crop use the same top-down rows as the detector.
-        # Verified by cropping a candidate's own box with siril-cli: the crop shows
-        # exactly that feature. The earlier flip (copied from the FITS CSV convention,
-        # where findstar reports bottom-up) put the box at the mirrored position.
         y_sel = y0
         # boxselect rejects a box that leaves the frame, so clamp to the image
         if w_img:
@@ -1288,10 +2358,13 @@ class Plugin:
             self.siril.cmd("boxselect", str(x0), str(y_sel), str(max(1, w)), str(max(1, hh)))
         except Exception:                   # noqa: BLE001 - older siril may not have it
             pass
-        # mark the whole frame's checked candidates, the picked one in red
-        others = [c for (i, c, pth, item) in self.rows
-                  if pth == path and (self.keep.get(item) or c is cand)]
-        self._draw_candidates(others, highlight=cand)
+        # mark the whole frame's checked candidates, the picked one in red.
+        # Matched on the frame index, not on the file: a FITSEQ / SER frame has
+        # no file of its own.
+        others = [c for (j, c, _pth, item) in self.rows
+                  if j == i and (self.keep.get(item) or c is cand)]
+        if self._draw_candidates(others, highlight=cand):
+            self._set_status(f"已在第 {i + 1} 帧标出这条候选")
 
 
 def main():
@@ -1315,10 +2388,16 @@ def main():
         pass
     Plugin(root)
 
-    # centre on screen, clamped to what the display actually has
+    # Centre on screen, clamped to what the display actually has. Both the
+    # size and the minimum follow the layout: a fixed 600 px height cut the
+    # bottom button row off (the window asked for 667), which nobody noticed
+    # until that row grew a second button.
     root.update_idletasks()
+    req_w, req_h = root.winfo_reqwidth(), root.winfo_reqheight()
     w = min(880, root.winfo_screenwidth() - 60)
-    h = min(600, root.winfo_screenheight() - 90)
+    h = min(max(600, req_h), root.winfo_screenheight() - 90)
+    root.minsize(min(720, w), min(max(540, req_h), h))
+    x = max(0, (root.winfo_screenwidth() - w) // 2)
     x = max(0, (root.winfo_screenwidth() - w) // 2)
     y = max(0, (root.winfo_screenheight() - h) // 2 - 30)
     root.geometry(f"{w}x{h}+{x}+{y}")

@@ -425,6 +425,186 @@ def toolbar_icons(master, color="#c9c9c9"):
 
 # -------------------------------------------------------------------- tooltip
 
+def round_box(canvas, x0, y0, x1, y1, r, fill, border=None, bw=1):
+    """Rounded rectangle drawn as an outer border polygon + an inset fill.
+
+    Tk has no rounded-rect primitive; smooth polygons approximate one well at
+    these radii and two passes give a crisp 1 px border.
+    """
+    def poly(a, b, c, d, rr, colour):
+        pts = [a + rr, b, c - rr, b, c, b, c, b + rr, c, d - rr, c, d,
+               c - rr, d, a + rr, d, a, d, a, d - rr, a, b + rr, a, b]
+        canvas.create_polygon(pts, fill=colour, outline=colour,
+                              smooth=True, splinesteps=16)
+
+    if border is not None:
+        poly(x0, y0, x1, y1, r, border)
+        inner = (x0 + bw, y0 + bw, x1 - bw, y1 - bw, max(0, r - bw))
+        poly(inner[0], inner[1], inner[2], inner[3], inner[4], fill)
+    else:
+        poly(x0, y0, x1, y1, r, fill)
+
+
+class Select(tk.Canvas):
+    """GTK-style dropdown: rounded flat field, chevron, popover list.
+
+    ttk's Combobox under clam keeps a square arrow button that clashes with
+    Siril's dialogs; this draws the field on a Canvas and opens a borderless
+    list with a blue highlight row, matching the deconvolution dialog's
+    combo boxes.
+    """
+
+    def __init__(self, master, values, variable=None, width=130, height=28,
+                 command=None):
+        super().__init__(master, width=width, height=height, bg=BG,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.values = list(values)
+        self.var = variable if variable is not None else tk.StringVar(
+            value=self.values[0] if self.values else "")
+        self.command = command
+        self._hover = False
+        self._popup = None
+        self._hover_idx = -1
+        self._item_h = 26
+        self._pad = 5
+        self._popup_w = width
+        self._popup_h = height
+        self.bind("<Button-1>", self._toggle)
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Destroy>", lambda _e: self._close_popup())
+        self.var.trace_add("write", lambda *_: self.redraw())
+
+    def redraw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 10 or h < 10:
+            return
+        r = min(7, max(2, h // 2 - 2))
+        fill = "#353535" if self._popup is not None else (
+            "#343434" if self._hover else "#2e2e2e")
+        border = "#5a5a5a" if (self._hover or self._popup is not None) else "#4a4a4a"
+        round_box(self, 0, 0, w - 1, h - 1, r, fill, border)
+        self.create_text(10, h / 2, text=self.var.get(), anchor="w",
+                         fill=FG, font=(FONT, 9))
+        cx, cy = w - 15, h / 2
+        self.create_line(cx - 4, cy - 2.5, cx, cy + 2.5, cx + 4, cy - 2.5,
+                         fill="#c6c6c6", width=1.6, capstyle="round",
+                         joinstyle="round")
+
+    # -- events -----------------------------------------------------------
+    def _enter(self, _event=None):
+        self._hover = True
+        self.redraw()
+
+    def _leave(self, _event=None):
+        self._hover = False
+        self.redraw()
+
+    def _toggle(self, _event=None):
+        if self._popup is not None:
+            self._close_popup()
+        else:
+            self._open_popup()
+
+    def _open_popup(self):
+        if not self.values or self._popup is not None:
+            return
+        self.update_idletasks()
+        font = tkfont.Font(font=(FONT, 9))
+        widest = max(font.measure(v) for v in self.values) + 34
+        w = max(self.winfo_width(), widest)
+        item_h = max(26, font.metrics("linespace") + 12)
+        pad = 5
+        h = pad * 2 + item_h * len(self.values)
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 3
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        if x + w > sw - 8:
+            x = max(8, sw - w - 8)
+        if y + h > sh - 8:
+            y = max(8, self.winfo_rooty() - h - 3)
+        popup = tk.Toplevel(self)
+        popup.wm_overrideredirect(True)
+        try:
+            popup.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        popup.geometry(f"{w}x{h}+{x}+{y}")
+        canvas = tk.Canvas(popup, width=w, height=h, bg=BG,
+                           highlightthickness=0, bd=0)
+        canvas.pack()
+        self._popup = popup
+        self._popup_canvas = canvas
+        self._popup_w, self._popup_h = w, h
+        self._item_h, self._pad = item_h, pad
+        cur = self.var.get()
+        self._hover_idx = self.values.index(cur) if cur in self.values else 0
+        canvas.bind("<Motion>", self._popup_motion)
+        canvas.bind("<Button-1>", self._popup_click)
+        popup.bind("<Escape>", lambda _e: self._close_popup())
+        self._draw_popup()
+        self.redraw()
+        try:
+            popup.grab_set()
+            popup.focus_force()
+        except tk.TclError:
+            pass
+
+    def _close_popup(self):
+        popup, self._popup = self._popup, None
+        if popup is not None:
+            try:
+                popup.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+            try:
+                self.redraw()
+            except tk.TclError:
+                pass
+
+    def _draw_popup(self):
+        canvas = self._popup_canvas
+        w, h = self._popup_w, self._popup_h
+        canvas.delete("all")
+        r = 7
+        round_box(canvas, 0, 0, w - 1, h - 1, r, "#1e1e1e", "#4a4a4a")
+        for i, value in enumerate(self.values):
+            y0 = self._pad + i * self._item_h
+            y1 = y0 + self._item_h
+            hot = i == self._hover_idx
+            if hot:
+                round_box(canvas, 2, y0 + 1, w - 3, y1 - 1, 4, ACCENT)
+            canvas.create_text(12, (y0 + y1) / 2, text=value, anchor="w",
+                               fill="#ffffff" if hot else FG,
+                               font=(FONT, 9))
+
+    def _idx_at(self, y):
+        idx = int((y - self._pad) // self._item_h)
+        return idx if 0 <= idx < len(self.values) else -1
+
+    def _popup_motion(self, event):
+        idx = self._idx_at(event.y)
+        if idx != self._hover_idx:
+            self._hover_idx = idx
+            self._draw_popup()
+
+    def _popup_click(self, event):
+        idx = self._idx_at(event.y)
+        if 0 <= idx < len(self.values):
+            self.var.set(self.values[idx])
+            self._close_popup()
+            if self.command is not None:
+                self.command(self.values[idx])
+        else:
+            self._close_popup()
+
+
 class Tooltip:
     """Dark tooltip below the widget, after a short hover - like Siril's own."""
 
