@@ -73,7 +73,7 @@ except ImportError:                     # some minimal python builds ship withou
     UI = None
     HAVE_TK = False
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 MAX_WORKERS = 3
 
 # Background (DBE) interpolation choices shown in the UI -> meteor_scan.Params.interp
@@ -242,7 +242,8 @@ class Target:
                 on_progress(k + 1, n)
         if all(paths) and len({os.path.basename(p) for p in paths}) == len(paths):
             self.paths = paths
-            self.frames = list(range(len(paths)))
+            # frames stay as given: a one-frame target of a sequence carries
+            # the frame's real index, not 0.
             return True
         # FITSEQ / SER: no per-frame files -> pixel-data fallback
         self.pixel = True
@@ -408,6 +409,28 @@ def _stem_of_frame(path):
     stem = os.path.splitext(os.path.basename(path))[0]
     m = re.match(r"^(.*?)(\d+)$", stem)
     return m.group(1) if m else stem
+
+
+def _smm_stems(kind, seq_label, frame_file, seq_mode):
+    """The .smm stem(s) a result is cached under, best first.
+
+    With 应用到序列 on, a sequence scan is cached under the sequence name
+    (light_.smm). With it off only the displayed frame is scanned, so the
+    result is the single frame's and its file name is the cache name
+    (light_002.smm) - which is also the name the same file opened alone
+    gets, so the two share the one cache.
+    """
+    stems = []
+    if kind == "sequence" and seq_mode and seq_label:
+        base = _seq_base_name(seq_label)
+        if base:
+            stems.append(base)
+    if frame_file:
+        stem = (_stem_of_frame(frame_file) if kind == "sequence" and seq_mode
+                else os.path.splitext(os.path.basename(frame_file))[0])
+        if stem and stem not in stems:
+            stems.append(stem)
+    return stems
 
 
 def _frame_suffix(bn, base):
@@ -825,18 +848,6 @@ SMM_EXT = ".smm"
 SMM_FORMAT = 1
 
 
-def smm_name_for(kind, label, path=None):
-    """The .smm file stem for a target: the sequence name or the frame's stem.
-
-    `label` is Target.label: a sequence's base name, or a single image's file
-    name. For FITS sequences the per-frame files carry the sequence name, for
-    FITSEQ / SER the container does, so one stem covers all three.
-    """
-    if kind == "sequence" or not path:
-        return _seq_base_name(label or "")
-    return os.path.splitext(os.path.basename(path))[0]
-
-
 def _file_signature(path):
     try:
         st = os.stat(path)
@@ -896,6 +907,14 @@ def smm_signature_ok(doc, files):
     sig = doc.get("signature") or {}
     old = {int(k): v for k, v in sig.items()}
     if set(old) != {i for i in files}:
+        # One file is one result whichever frame slot it was scanned in: the
+        # frame on screen of a sequence (its index) and the same file opened
+        # on its own (slot 0) share <file>.smm.
+        if len(old) == 1 and len(files) == 1 and None not in files.values():
+            (ov,) = old.values()
+            (fv,) = files.values()
+            if _file_signature(fv) == ov:
+                return True, None
         return False, "帧的数量或编号与缓存不一致"
     for i, f in files.items():
         was = old.get(i)
@@ -1001,6 +1020,7 @@ class Plugin:
         self._cache_note = ""
         self._cache_stale = ""            # why a .smm was not used, if one was found
         self._cache_stems_now = []
+        self._scanned_seq_mode = False    # the results came from a mode-on scan
         self._last_is_seq, self._last_fn = False, None
         # a click on a row of a frame Siril is not showing: filled in when the
         # user gets there (see _pending_goto)
@@ -1137,7 +1157,8 @@ class Plugin:
         self.chk_mode = UI.CheckBox(row5, "应用到序列", variable=self.var_mode,
                                     command=self._on_mode_change)
         self.chk_mode.pack(side="left")
-        _seq_tip = ("相邻帧两阶段时序过滤：先剔除静止地景/固定亮线（含赤道仪跟踪引起的地景平移，"
+        _seq_tip = ("不勾选时扫描只处理 Siril 当前显示的帧；勾选后扫描整个序列，"
+                    "相邻帧两阶段时序过滤：先剔除静止地景/固定亮线（含赤道仪跟踪引起的地景平移，"
                     "见“地景平移 px”），再剔除沿拟合弧线连续移动的卫星或飞机。")
         UI.Tooltip(self.chk_mode.lbl, _seq_tip)
         UI.Tooltip(self.chk_mode.box, _seq_tip)
@@ -1405,20 +1426,19 @@ class Plugin:
         return self._siril_wd()
 
     def _cache_stems(self, kind, fn=None):
-        """Every .smm stem the current target could be cached under, best first."""
-        stems = []
-        if kind == "sequence" and self.siril is not None:
+        """Every .smm stem the current target could be cached under, best first.
+
+        Follows the mode: with 应用到序列 on the whole sequence is scanned and
+        cached under the sequence name; with it off only the frame on screen
+        is, so the frame's own name is the cache name (see _smm_stems).
+        """
+        seq_mode = bool(self.var_mode.get())
+        label = ""
+        if kind == "sequence" and seq_mode and self.siril is not None:
             info = _seq_info(self.siril)
             if info is not None:
-                base = _seq_base_name(info.get("seqname") or "")
-                if base:
-                    stems.append(base)
-        if fn:
-            stem = (_stem_of_frame(fn) if kind == "sequence"
-                    else os.path.splitext(os.path.basename(fn))[0])
-            if stem and stem not in stems:
-                stems.append(stem)
-        return stems
+                label = info.get("seqname") or ""
+        return _smm_stems(kind, label, fn, seq_mode)
 
     def _refresh_cache_state(self):
         """After the target changed: is there a cached result for it on disk?"""
@@ -1511,6 +1531,9 @@ class Plugin:
         self.busy = True
         self.cancel.clear()
         self._scan_total = 0
+        self._results = {}
+        self._files = {}
+        self._scanned_seq_mode = False
         self._from_cache = False
         self._cache_stale = ""
         self._pending_goto = None
@@ -1537,26 +1560,43 @@ class Plugin:
                 self.q.put(("alert", "Siril 未加载序列"))
                 self.q.put(("abort",))
                 return
+            if target.kind == "sequence" and not seq_mode:
+                # 应用到序列 is off: scan only the frame Siril is showing, not
+                # the whole sequence. Done here, before ensure_paths(), so the
+                # other frames' filenames are not even asked for.
+                info = _seq_info(self.siril)
+                idx = info["index"] if info is not None else -1
+                if idx >= 0:
+                    target = Target("sequence", target.label, None, [idx])
+                else:
+                    # A single image (a result image) on screen while the
+                    # sequence stays loaded: treat it like any single image.
+                    fn = None
+                    try:
+                        fn = self.siril.get_image_filename()
+                    except Exception:       # noqa: BLE001
+                        fn = None
+                    if not fn:
+                        self.q.put(("alert", "Siril 当前没有显示序列的帧；切到一帧再扫描"))
+                        self.q.put(("abort",))
+                        return
+                    target = Target("image", os.path.basename(fn), [fn], [0])
             self.q.put(("total", len(target)))
-            if target.kind == "sequence":
+            if target.kind == "sequence" and seq_mode:
                 self.q.put(("status", "读取序列帧列表…"))
+            elif target.kind == "sequence":
+                self.q.put(("status",
+                            f"未勾选“应用到序列”：只扫描第 {target.frames[0] + 1} 帧"))
             use_ipc = not target.ensure_paths(self.siril, self._fn_progress, self.cancel)
             files = ({i: None for i in target.frames} if use_ipc
-                     else {i: path for i, path in enumerate(target.paths)})
+                     else {f: path for f, path in zip(target.frames, target.paths)})
             # The .smm stem comes from the target as it is NOW, not from the
             # last refresh: the user may have loaded another sequence and
             # clicked scan without refreshing first. Same rule as
             # _cache_stems(), so a scan and a refresh agree on the file name.
             first = next((p for p in files.values() if p), None)
-            stems = []
-            if target.kind == "sequence" and target.label:
-                stems.append(_seq_base_name(target.label))
-            if first:
-                stem = (_stem_of_frame(first) if target.kind == "sequence"
-                        else os.path.splitext(os.path.basename(first))[0])
-                if stem and stem not in stems:
-                    stems.append(stem)
-            self.q.put(("scan_target", target.kind, target.label, files, stems))
+            stems = _smm_stems(target.kind, target.label, first, seq_mode)
+            self.q.put(("scan_target", target.kind, target.label, files, stems, seq_mode))
             # A result cached for this target, with every frame still the same
             # file it was scanned from, is the result: no second detection.
             cached = self._try_cache(target, files, seq_mode, stems)
@@ -1577,7 +1617,8 @@ class Plugin:
                     self.q.put(("row", f, r, done))
             else:
                 paths = target.paths
-                jobs = [(i, path, min_len, p) for i, path in enumerate(paths)]
+                jobs = [(i, path, min_len, p)
+                        for i, path in zip(target.frames, paths)]
                 # chunks keep the order tidy and let "停止" bite within a few
                 # frames instead of after the whole 600-frame queue
                 with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -1672,11 +1713,16 @@ class Plugin:
         if self.var_mode.get() and not self._sequence_open():
             self.var_mode.set(False)
             messagebox.showwarning("Meteor Scan", "Siril 未加载序列")
+            self._refresh_cache_state()
             return
         if self.var_mode.get():
             self.seq_prefix_frame.pack(side="left", padx=(24, 0))
         else:
             self.seq_prefix_frame.pack_forget()
+        # the cache the refresh/scan looks for changed with the scope: the
+        # sequence's .smm is for a whole-sequence scan, the frame's own .smm
+        # is for the frame on screen
+        self._refresh_cache_state()
         # the mode only matters once results exist: a finished scan cannot be
         # re-filtered without the residuals, so tell the user to rescan.
         if self.rows:
@@ -1686,6 +1732,8 @@ class Plugin:
             extra = f"，地景平移 ±{px:.0f} px" if px > 0 else ""
             self._set_status(f"已启用序列过滤{extra}；扫描后用“导出到序列”"
                              f"生成 {self.var_prefix.get().strip()}…")
+        else:
+            self._set_status("仅单帧：扫描只处理 Siril 当前显示的帧")
         self._update_export_state()
 
     def _poll(self):
@@ -1705,10 +1753,19 @@ class Plugin:
                 elif kind == "target":
                     self._on_target(msg[1], msg[2], msg[3] if len(msg) > 3 else None)
                 elif kind == "scan_target":
-                    _, tkind, label, files, stems = msg
+                    _, tkind, label, files, stems, smode = msg
                     self._target_kind, self._target_label = tkind, label
                     self._files = files
-                    self._target_dir = self._cache_dir(tkind, self._last_fn)
+                    self._scanned_seq_mode = bool(smode)
+                    first = next((p for p in files.values() if p), None)
+                    self._target_dir = (os.path.dirname(first) if first
+                                        else self._cache_dir(tkind, self._last_fn))
+                    if first:
+                        # what was just scanned is what Siril has open now; keep
+                        # the cache lookup (_refresh_cache_state) in step even if
+                        # 刷新 was not pressed after switching targets
+                        self._last_is_seq = (tkind == "sequence")
+                        self._last_fn = first
                     # what the .smm of this target is called, for writing it
                     self._cache_stems_now = stems or self._cache_stems(tkind, self._last_fn)
                 elif kind == "status":
@@ -1757,11 +1814,21 @@ class Plugin:
         """The scan found a .smm for this target: show it, skip the detection."""
         path, doc = payload
         self._target_dir = os.path.dirname(path)
+        # A file's frame slot differs between a sequence scan (its 0-based
+        # index) and a single-file scan (0). The same frame can load a cache
+        # written in the other context; key the rows by the local slot then.
+        by_file = {os.path.normcase(os.path.abspath(p)): i
+                   for i, p in self._files.items() if p}
         results = {}
         for key, fr in doc["frames"].items():
             cands = fr.get("cands") or []
-            if cands:
-                results[int(key)] = dict(path=fr.get("file"), candidates=cands)
+            if not cands:
+                continue
+            i = int(key)
+            f = fr.get("file")
+            if i not in self._files and f:
+                i = by_file.get(os.path.normcase(os.path.abspath(f)), i)
+            results[i] = dict(path=f, candidates=cands)
         meta = doc.get("meta") or {}
         self._rebuild(results)
         self._from_cache = True
@@ -1791,11 +1858,13 @@ class Plugin:
         self._update_export_state()
 
     def _update_export_state(self):
-        """Export to sequence needs the mode on and a scanned, unfiltered-free table."""
+        """导出到序列 needs a mode-on scan: the whole sequence scanned, not
+        the single frame of a mode-off scan followed by ticking the box."""
         btn = getattr(self, "btn_export_seq", None)
         if btn is None:
             return
-        ok = bool(self.var_mode.get()) and not self.busy and bool(self._results)
+        ok = (bool(self.var_mode.get()) and self._scanned_seq_mode
+              and not self.busy and bool(self._results))
         btn.configure(state="normal" if ok else "disabled")
 
     def export_to_sequence(self):
@@ -1807,6 +1876,11 @@ class Plugin:
             return
         if self._target_kind != "sequence":
             messagebox.showwarning("Meteor Scan", "当前结果不是序列的，无法导出到序列")
+            return
+        if not self._scanned_seq_mode:
+            messagebox.showwarning(
+                "Meteor Scan",
+                "当前结果来自单帧扫描：勾选“应用到序列”后重新扫描，再导出到序列")
             return
         prefix = self.var_prefix.get().strip()
         err = valid_seq_prefix(prefix)
@@ -1863,20 +1937,22 @@ class Plugin:
     def _write_smm(self):
         """Put the in-memory result next to the data as <name>.smm. Path or None.
 
-        Binds the result to the ORIGINAL sequence (the one that was scanned),
-        not to the subset just written: a subset has its own name and only a
-        few frames, and the cache exists so that opening the full sequence
-        again does not mean scanning it again.
+        A mode-on scan binds the result to the ORIGINAL sequence (the one that
+        was scanned), not to the subset just written: a subset has its own
+        name and only a few frames, and the cache exists so that opening the
+        full sequence again does not mean scanning it again. A mode-off scan
+        only saw the frame on screen, so its .smm is named after that frame
+        file - the same name that frame gets when opened as a single image.
         """
         try:
             p = self.params()
         except CoreUnavailable:
             p = None
         # Same stem the lookup in _try_cache() / _refresh_cache_state() uses,
-        # so what is written here is what the next scan finds.
-        stem = (self._cache_stems_now[0] if self._cache_stems_now
-                else smm_name_for(self._target_kind or "image", self._target_label,
-                                  next((f for f in self._files.values() if f), None)))
+        # so what is written here is what the next scan finds. Empty for a
+        # pixel-mode frame of a sequence (FITSEQ / SER) in mode-off: there is
+        # no per-frame file to name a single-frame cache after.
+        stem = self._cache_stems_now[0] if self._cache_stems_now else ""
         path = smm_path(self._target_dir, stem)
         if not path:
             return None
