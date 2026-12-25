@@ -15,6 +15,9 @@ scan        single-frame linear detection (~0.25 s/frame at 16 MP). With --seque
             Only for a real time series.
 transient   group-median search after ECC registration. Slow, catches any shape; use
             it to cross-check a negative result.
+selftest    inject synthetic ordinary meteors (random position, direction, brightness,
+            PSF-limited width) into a real frame, one per trial, and report what the
+            detector finds per magnitude tier. --efficiency draws the efficiency curve.
 
 Requirements: numpy, opencv-python.
 
@@ -22,6 +25,8 @@ Requirements: numpy, opencv-python.
     python meteor_scan.py scan  <dir>/nightscape --sequence
     python meteor_scan.py transient <dir>/lights --group 20
     python meteor_scan.py selftest <dir>/lights/Light_0001.fit
+    python meteor_scan.py selftest <dir>/lights/Light_0001.fit --seed 3 --count 24
+    python meteor_scan.py selftest <dir>/lights/Light_0001.fit --efficiency --per-mag 20
 
 Results go to results.csv, plus optional annotated JPEGs.
 """
@@ -1840,46 +1845,312 @@ def transient_scan(files: list[str], group: int = 20, binning: int = 4,
 
 # --------------------------------------------------------------------------- selftest
 
-def selftest(path: str, length_px: int = 1500, amp_sigma: float = 8.0, binning: int = 4) -> int:
-    """Inject a synthetic trail into a copy of a real file and run the whole pipeline.
+# Ordinary meteors only, no fireballs. These bounds bracket what a DSLR frame
+# records; fireballs are excluded on purpose (their width is not PSF-like).
+#
+# References for the synthetic-meteor model below (full entries in README.md):
+#   Koten et al. 2004, A&A 428, 683, doi 10.1051/0004-6361:20041485
+#     light curves of shower meteors: I = 10^(-0.4 M), photometric mass range
+#     1e-7 to 1e-4 kg for +4.7 to -2.1 mag meteors.
+#   Ceplecha et al. 1998, Space Sci. Rev. 84, 327, doi 10.1023/A:1005069928850
+#     initial trail radius r0 ~ rho_air^-0.25 v^0.6: width is set by height
+#     (air density) and speed, not by magnitude.
+#   Stokan et al. 2013, MNRAS 433, 962, doi 10.1093/mnras/stt779
+#     faint meteors (~+3 mag): optical trail width varies as 1 / air density,
+#     up to 100 m above 110 km; measured directly with a narrow-field camera.
+#   Kaiser, Brown & Hawkes 2005, EMP 95, 579, doi 10.1007/s11038-005-9024-z
+#     faint meteors (+9 limit): most trails unresolved, FWHM upper limits < 1 m
+#     after instrumental correction; widest resolved 1.37 +- 0.71 m.
+_ST_TIERS = (                  # (name, mag_lo, mag_hi) - one draw per tier per round
+    ("bright", 1.5, 2.5),      # must all be found: 100 % efficiency on every frame tested
+    ("middle", 2.5, 3.5),      # the cliff: reported, not gated. Efficiency here goes from ~90 %
+                                # to ~10 % within one magnitude on 8-bit video
+    ("faint",  3.5, 6.5),       # below what the frame shows: reported only
+)
+_ST_FLOOR_MAG = 3.0             # magnitude that reads _ST_FLOOR_AMP sigma/px at the ridge. Measured
+                                # on a 1280x720 8-bit video frame with the standard preset: flat
+                                # 300 px line, 8 sigma found / 6 missed; with the real meteor light
+                                # profile (bright middle, tapered ends) the cliff sits at 8-12 sigma.
+_ST_FLOOR_AMP = 8.0             # sigma/px at the ridge that the standard preset just detects on a
+                                # flat line (measured: 300 px, 8 sigma found, 6 missed)
+_ST_COL_R0 = 0.95               # trail radius (rms) at 100 km and 40 km/s, metres. Baggaley's
+                                # formula as quoted in Kaiser et al. 2005: log10 r0 =
+                                # 0.0194 h - 1.96 + 0.6 log10(v/40) -> 0.95 m there.
+_ST_COL_H = (80.0, 115.0)       # ablation heights of ordinary meteors, km. Above ~115 km the
+                                # width grows faster than rho^-0.25 (Stokan et al. 2013 saw
+                                # up to 100 m above 110 km, on +3 mag meteors); that regime
+                                # is outside this model, so the range stops below it.
+_ST_COL_V = (11.0, 72.0)        # entry speeds, km/s: Earth's escape velocity to 72 km/s
+_ST_COL_SCALE_H = 6.5           # atmospheric scale height near 100 km, km
+_ST_W_EXP_V = 0.6               # r0 ~ v^0.6 (Ceplecha et al. 1998)
+_ST_M_PER_PX = 43.0             # metres per original px at 100 km. 23 mm / 4.77 um = 1.49 "/px;
+                                # at 100 km that is 43 m. A wide-field video camera (1280 px over
+                                # 60 deg) is 80 m/px; either way an ordinary meteor's column is
+                                # far below one pixel, so its width on the frame IS the PSF.
+_ST_PSF_FWHM = 5.0              # original px. Stars on the nine meteor layers: 4.0-4.2 px, plus the
+                                # detector's own 1 binned px blur in quadrature -> 5.0 px.
+_ST_LEN = (150, 900)            # trail length on the frame, original px
+_ST_TAPER = 0.60                # intensity at the very ends relative to the middle
+_ST_LIGHTCURVE = 0.25           # 0 = flat, 1 = strong fade-in / fade-out at both ends
 
-    This is the only honest way to report a negative result: prove the detector
-    reacts to a trail of known brightness in *your* data.
+
+def _st_draw(rng, hh: int, ww: int, binning: int, ref_amp: float, ref_len: float,
+             tier: int = 0):
+    """One synthetic ordinary meteor: where, which way, how bright, how wide.
+
+    hh, ww are ORIGINAL pixels; the result is in original-pixel units. `tier`
+    indexes _ST_TIERS; the magnitude is uniform inside that tier so each tier
+    gets the same number of draws whatever the frame's floor is.
+
+    Magnitude -> ridge amplitude (sigma/px) is a power law in flux pinned to the
+    detection floor: mag _ST_FLOOR_MAG reads _ST_FLOOR_AMP sigma/px. Brighter
+    meteors are 10^(0.4 (M_floor - M)) x that. `ref_amp` / `ref_len` are
+    accepted so the old CLI keeps working; they are unused, because the floor is
+    a property of the detector and the frame, not of a trail length.
+
+    Width: the luminous column of an ordinary meteor is about a metre wide,
+    set by height (air density) and speed, NOT by magnitude (Ceplecha et al.
+    1998, r0 ~ rho_air^-0.25 v^0.6; Stokan et al. 2013; Kaiser et al. 2005).
+    At 43 m per px it is unresolved on every DSLR frame here, so the trail is
+    drawn with the PSF width and the column is a small addition in quadrature:
+
+        r0 = r_ref * exp((h - 100) / (4 H)) * (v / 40)^0.6     (metres, rms)
+        FWHM = sqrt(PSF^2 + (2.355 r0 / m_per_px)^2)
+
+    r_ref is Baggaley's initial-radius formula as quoted by Kaiser et al. 2005,
+    log10 r0 = 0.0194 h - 1.96 + 0.6 log10(v / 40), evaluated at h = 100 km,
+    v = 40 km/s: 0.95 m. The height exponent is Ceplecha's rho^-0.25 with
+    rho ~ exp(-h / H). The formula is kept even though the column term is
+    under 0.2 px for every draw: it is where a high-altitude or very fast
+    meteor gets its width, and it is what a fireball model would build on.
+    Fireballs themselves are out of scope here.
     """
+    lo, hi = _ST_LEN
+    L = float(rng.uniform(lo, min(hi, 0.5 * min(hh, ww))))
+    ang = float(rng.uniform(0.0, 180.0))
+    a = np.deg2rad(ang)
+    ux, uy = float(np.cos(a)), float(np.sin(a))
+    # Centre placed so the whole trail is inside the frame, with a margin of one
+    # border band (edge_* is 4 binned px; a trail touching the edge would test
+    # the border code, not the detector).
+    m = 6 * binning
+    ext_x, ext_y = abs(ux) * L / 2.0, abs(uy) * L / 2.0
+    for _ in range(100):
+        cx = float(rng.uniform(m + ext_x, ww - m - ext_x)) if ww - 2 * m > 2 * ext_x else ww / 2.0
+        cy = float(rng.uniform(m + ext_y, hh - m - ext_y)) if hh - 2 * m > 2 * ext_y else hh / 2.0
+        if m + ext_x <= cx <= ww - m - ext_x and m + ext_y <= cy <= hh - m - ext_y:
+            break
+    _, m_lo, m_hi = _ST_TIERS[tier]
+    mag = float(rng.uniform(m_lo, m_hi))
+    h_km = float(rng.uniform(_ST_COL_H[0], _ST_COL_H[1]))
+    v_kms = float(rng.uniform(_ST_COL_V[0], _ST_COL_V[1]))
+    r0 = _ST_COL_R0 * np.exp((h_km - 100.0) / (4.0 * _ST_COL_SCALE_H)) * (v_kms / 40.0) ** _ST_W_EXP_V
+    fwhm = float(np.hypot(_ST_PSF_FWHM, 2.355 * r0 / _ST_M_PER_PX))
+    amp = _ST_FLOOR_AMP * 10.0 ** (0.4 * (_ST_FLOOR_MAG - mag))
+    s = np.linspace(0.0, 1.0, max(int(L), 16), dtype=np.float32)
+    taper = _ST_TAPER + (1.0 - _ST_TAPER) * np.clip(np.minimum(s, 1.0 - s) / 0.25, 0.0, 1.0)
+    curve = 1.0 - _ST_LIGHTCURVE * np.abs(2.0 * s - 1.0) ** 1.5
+    along = (taper * curve).astype(np.float32)
+    return dict(L=L, ang=ang, cx=cx, cy=cy, ux=ux, uy=uy, mag=mag, fwhm=fwhm, h_km=h_km,
+                v_kms=v_kms, r0=float(r0), amp=float(amp), along=along, sigma_trail=fwhm / 2.3548)
+
+
+def _st_render(tr, hh: int, ww: int, supers: int = 4) -> np.ndarray:
+    """Render one drawn meteor as a unit-peak map in ORIGINAL pixels.
+
+    Supersampled x4 so a sub-pixel-wide Gaussian is integrated, not aliased.
+    """
+    s = supers
+    big = np.zeros((hh * s, ww * s), np.float32)
+    x1 = int(round((tr["cx"] - tr["ux"] * tr["L"] / 2) * s))
+    y1 = int(round((tr["cy"] - tr["uy"] * tr["L"] / 2) * s))
+    x2 = int(round((tr["cx"] + tr["ux"] * tr["L"] / 2) * s))
+    y2 = int(round((tr["cy"] + tr["uy"] * tr["L"] / 2) * s))
+    core = cv2.line(big.copy(), (x1, y1), (x2, y2), 1.0, 1, cv2.LINE_8)
+    # sigma in supersampled px; 0.35 original px is the thinnest drawn trail
+    sig_s = max(tr["sigma_trail"] * s, 0.6)
+    m = cv2.GaussianBlur(core, (0, 0), sig_s)[::s, ::s]
+    m /= max(float(m.max()), 1e-9)
+    # Light profile along the trail: bright in the middle, tapered at the ends.
+    n = m.shape[0]
+    xs = np.arange(ww, dtype=np.float32)[None, :]
+    ys = np.arange(hh, dtype=np.float32)[:, None]
+    t = ((xs - (tr["cx"] - tr["ux"] * tr["L"] / 2)) * tr["ux"]
+         + (ys - (tr["cy"] - tr["uy"] * tr["L"] / 2)) * tr["uy"]) / tr["L"]
+    prof = np.interp(np.clip(t, 0.0, 1.0), np.linspace(0.0, 1.0, len(tr["along"])), tr["along"]).astype(np.float32)
+    return m * prof
+
+
+def _st_match(cands: list[dict], tr: dict, binning: int, tol: float = 12.0) -> tuple | None:
+    """The first candidate that lies on the drawn trail, as (cand, cover).
+
+    Same test as tools/regress_trails.py uses on real meteors: both endpoints of
+    the candidate within `tol` ORIGINAL px of the infinite line through the
+    trail, direction within 8 deg, and the candidate covering at least 30 % of
+    the trail's length. Endpoints are NOT required to coincide: a Hough segment
+    that runs past the meteor into a neighbouring structure still found the
+    meteor, and the old endpoint test scored that as a miss.
+    """
+    ax, ay = tr["cx"] - tr["ux"] * tr["L"] / 2, tr["cy"] - tr["uy"] * tr["L"] / 2
+    bx, by = tr["cx"] + tr["ux"] * tr["L"] / 2, tr["cy"] + tr["uy"] * tr["L"] / 2
+    dx, dy = bx - ax, by - ay
+    L = float(np.hypot(dx, dy))
+    ux, uy = dx / L, dy / L
+    best = None
+    for c in cands:
+        cx1, cy1, cx2, cy2 = (c["x1"] * binning, c["y1"] * binning,
+                              c["x2"] * binning, c["y2"] * binning)
+        cdx, cdy = cx2 - cx1, cy2 - cy1
+        cL = float(np.hypot(cdx, cdy))
+        if cL < 1e-6 or abs((dx * cdx + dy * cdy) / (L * cL)) < np.cos(np.deg2rad(8.0)):
+            continue
+        r1x, r1y, r2x, r2y = cx1 - ax, cy1 - ay, cx2 - ax, cy2 - ay
+        if max(abs(r1x * -uy + r1y * ux), abs(r2x * -uy + r2y * ux)) > tol:
+            continue
+        t1, t2 = (r1x * ux + r1y * uy) / L, (r2x * ux + r2y * uy) / L
+        lo, hi = max(0.0, min(t1, t2)), min(1.0, max(t1, t2))
+        cover = max(0.0, hi - lo)
+        if cover >= 0.30 and (best is None or cover > best[1]):
+            best = (c, cover)
+    return best
+
+
+def selftest_efficiency(path: str, binning: int = 4, per_mag: int = 60, seed: int | None = None,
+                        mags: tuple = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0)) -> int:
+    """Detection efficiency as a function of magnitude, on this frame.
+
+    For each magnitude, `per_mag` meteors are drawn with random position,
+    direction and length (the bright tier's geometry, so only brightness
+    changes across the curve) and run through the standard preset. The result is
+    the efficiency curve the detector has on THIS frame's noise; it is what
+    tells a +3 from a +5 on the user's own data.
+
+    Exit status is always 0: this is a measurement, not a pass/fail test. Costs
+    about 1 s per draw on a 720p frame and 8 s on a 16 MP one, so keep `per_mag`
+    small on big frames (40 x 9 magnitudes = 12 min on a 16 MP light).
+    """
+    rng = np.random.default_rng(seed)
     p = Params(binning=binning)
-    a, hdr = read_fits(path)
-    hh, ww = a.shape
-    mask = np.zeros((hh, ww), np.float32)
-    L = min(length_px, int(0.7 * min(hh, ww)))
-    ang = np.deg2rad(30)
-    cx, cy = ww // 2, hh // 2
-    x1 = int(cx - L / 2 * np.cos(ang)); y1 = int(cy - L / 2 * np.sin(ang))
-    x2 = int(cx + L / 2 * np.cos(ang)); y2 = int(cy + L / 2 * np.sin(ang))
-    cv2.line(mask, (x1, y1), (x2, y2), 1.0, 9)
     b0, _ = load_binned(path, binning)
     nr0, sig = residual(b0, p)
-    z = nr0 + cv2.resize(mask, (b0.shape[1], b0.shape[0]), interpolation=cv2.INTER_AREA) * amp_sigma
-    min_len = max(int(round(L * 0.8 / binning)), 8)
-    cands = detect_lines(z, min_len, p)
-    print(f"sigma={sig:.1f} ADU (binned)   injected: {L} px, {amp_sigma:.0f} sigma/pixel, 9 px wide")
-    if not cands:
-        print("FAIL - nothing detected. Lower --amp / check the edge masks.")
+    H, W = b0.shape
+    hh, ww = H * binning, W * binning
+    print(f"detection efficiency, standard preset   frame {ww}x{hh}, bin {binning}, "
+          f"sigma {sig:.2f} ADU   {per_mag} draws per magnitude   "
+          f"seed {seed if seed is not None else 'random'}")
+    # Length split at the middle of what this frame can actually hold (a 1280x720
+    # frame tops out at 360 px trails, a 16 MP one at 900).
+    l_mid = 0.5 * (_ST_LEN[0] + min(_ST_LEN[1], 0.5 * min(hh, ww)))
+    print(f"{'mag':>5} {'amp/px':>7} {'eff':>6}  {'short':>5} {'long':>5}  curve   (short < {l_mid:.0f} px)")
+    for mag in mags:
+        hits, short, long_ = 0, [0, 0], [0, 0]
+        for _ in range(per_mag):
+            tr = _st_draw(rng, hh, ww, binning, 8.0, 1500.0, 0)      # geometry only
+            tr["mag"] = float(mag)
+            tr["amp"] = _ST_FLOOR_AMP * 10.0 ** (0.4 * (_ST_FLOOR_MAG - mag))
+            img = _st_render(tr, hh, ww)
+            small = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+            c = detect_lines(nr0 + small * tr["amp"], max(int(round(tr["L"] * 0.6 / binning)), 8),
+                             p, b=b0 + small * tr["amp"] * sig)
+            ok = _st_match(c, tr, binning) is not None
+            hits += ok
+            bucket = short if tr["L"] < l_mid else long_
+            bucket[1] += 1
+            bucket[0] += ok
+        eff = hits / per_mag
+        bar = "#" * int(round(40 * eff))
+        print(f"{mag:5.1f} {tr['amp']:7.2f} {eff:6.0%}  {short[0] / max(short[1], 1):5.0%} "
+              f"{long_[0] / max(long_[1], 1):5.0%}  {bar}")
+    print("short / long: efficiency for trails under / over that length. A gap between "
+          "them is the integrated-SNR gate (snr_min), not the per-pixel one.")
+    return 0
+
+
+def selftest(path: str, length_px: int = 1500, amp_sigma: float = 8.0, binning: int = 4,
+             count: int = 12, seed: int | None = None) -> int:
+    """Inject synthetic ordinary meteors into a copy of a real file, one per trial,
+    and run the whole pipeline on each.
+
+    This is the only honest way to report a negative result: prove the detector
+    reacts to trails of known brightness in *your* data. The old version drew one
+    fixed 30-degree line through the centre at one brightness; this one draws
+    `count` meteors with random position, direction, length and brightness, and a
+    width from the PSF + luminous-column model. No fireballs: the faint end of
+    the draws is a +6.5 meteor, the bright end +2.
+
+    PASS rule. The draws come in three magnitude tiers, one per tier per round,
+    so each tier always has the same count whatever the frame's floor is:
+
+      bright  (1.5-2.5)  every one must be found. Measured efficiency here is
+                         100 % on every frame tested, so a miss is a regression.
+      middle  (2.5-3.5)  reported. This is where efficiency falls off a cliff
+                         (90 % -> 10 % within one magnitude on 8-bit video), so
+                         a pass/fail rule would be a coin toss; the number itself
+                         is the result.
+      faint   (3.5-6.5)  reported. Below what the frame shows.
+
+    A candidate counts as found when it lies on the drawn trail (same test as
+    tools/regress_trails.py: both endpoints within 12 px of its line, direction
+    within 8 deg, covering >= 30 % of its length).
+
+    The printout ends with the faintest magnitude found on this frame. A 16-bit
+    light reaches deeper than 8-bit video.
+
+    `length_px` and `amp_sigma` keep the old CLI working; they are reported and
+    unused (the brightness scale is pinned to the detection floor, see _st_draw).
+    """
+    rng = np.random.default_rng(seed)
+    p = Params(binning=binning)
+    b0, _ = load_binned(path, binning)
+    nr0, sig = residual(b0, p)
+    H, W = b0.shape
+    hh, ww = H * binning, W * binning
+    # One draw per tier per round, so each tier ends with the same count.
+    rounds = max(1, (count + len(_ST_TIERS) - 1) // len(_ST_TIERS))
+    print(f"sigma={sig:.2f} ADU (binned)   frame {ww}x{hh}, bin {binning}   "
+          f"seed {seed if seed is not None else 'random'}")
+    print(f"{'#':>2} {'tier':6} {'mag':>5} {'len':>5} {'ang':>6} {'h km':>5} {'v':>4} {'r0 m':>5} "
+          f"{'FWHM':>5} {'amp/px':>7}  result")
+    tiers = {t[0]: [0, 0] for t in _ST_TIERS}
+    fails, found_mags = [], []
+    for i in range(rounds * len(_ST_TIERS)):
+        tier_i = i % len(_ST_TIERS)
+        tr = _st_draw(rng, hh, ww, binning, amp_sigma, float(length_px), tier_i)
+        img = _st_render(tr, hh, ww)
+        small = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+        z = nr0 + small * tr["amp"]
+        bb = b0 + small * tr["amp"] * sig
+        cands = detect_lines(z, max(int(round(tr["L"] * 0.6 / binning)), 8), p, b=bb)
+        hit = _st_match(cands, tr, binning)
+        name = _ST_TIERS[tier_i][0]
+        tiers[name][1] += 1
+        if hit:
+            tiers[name][0] += 1
+            found_mags.append(tr["mag"])
+        elif name == "bright":
+            fails.append(i)
+        res = (f"found  len {hit[0]['length'] * binning:5.0f}  med {hit[0]['med']:5.1f}s  "
+               f"w {hit[0]['width']:.1f}  cover {hit[1]:3.0%}") if hit else "MISSED"
+        print(f"{i + 1:>2} {name:6} {tr['mag']:5.1f} {tr['L']:5.0f} {tr['ang']:6.1f} "
+              f"{tr['h_km']:5.0f} {tr['v_kms']:4.0f} {tr['r0']:5.2f} {tr['fwhm']:5.1f} "
+              f"{tr['amp']:7.2f}  {res}")
+    b, mid, f = tiers["bright"], tiers["middle"], tiers["faint"]
+    print(f"bright (1.5-2.5): {b[0]}/{b[1]} found (must be all)")
+    print(f"middle (2.5-3.5): {mid[0]}/{mid[1]} found (the cliff, reported)")
+    print(f"faint  (3.5-6.5): {f[0]}/{f[1]} found (reported only)")
+    if found_mags:
+        print(f"faintest found on this frame: mag {max(found_mags):.1f}")
+    else:
+        print("nothing found at any magnitude")
+    if fails:
+        print(f"FAIL - bright meteors missed: {[i + 1 for i in fails]}. Re-run with --seed "
+              f"to repeat this exact draw.")
         return 1
-    best = max(cands, key=lambda c: c["length"])
-    # A segment has no direction: the mirrored Hough pass returns trails reversed.
-    # Score both pairings by the WORST of the two endpoints, then keep the better
-    # pairing. (The old min(err1, err2) compared same-order endpoints only and
-    # passed when ONE endpoint was close, failed when the segment came back reversed.)
-    bx1, by1, bx2, by2 = (best["x1"] * binning, best["y1"] * binning,
-                          best["x2"] * binning, best["y2"] * binning)
-    err_fwd = max(np.hypot(bx1 - x1, by1 - y1), np.hypot(bx2 - x2, by2 - y2))
-    err_rev = max(np.hypot(bx2 - x1, by2 - y1), np.hypot(bx1 - x2, by1 - y2))
-    err = min(err_fwd, err_rev)
-    ok = best["length"] * binning > 0.8 * L and err < 0.15 * L
-    print(f"detected: len={best['length'] * binning:.0f} px  med={best['med']:.1f} sigma  "
-          f"endpoint error={err:.0f} px")
-    print("PASS" if ok else "FAIL - detected something, but geometry is off")
-    return 0 if ok else 1
+    if b[1] == 0:
+        print("FAIL - no bright draw; raise --count")
+        return 1
+    print("PASS")
+    return 0
 
 
 # -------------------------------------------------------------------------------- CLI
@@ -1962,16 +2233,30 @@ def main(argv=None) -> int:
     tp.add_argument("--sigma", type=float, default=5.0)
     tp.add_argument("--min-area", type=int, default=20, help="binned pixels")
 
-    st = sub.add_parser("selftest", help="inject a synthetic trail and verify detection")
-    st.add_argument("target", help="one real FITS file")
-    st.add_argument("--length-px", type=int, default=1500)
-    st.add_argument("--amp", type=float, default=8.0, help="trail brightness, sigma per pixel")
+    st = sub.add_parser("selftest", help="inject synthetic ordinary meteors and verify detection")
+    st.add_argument("target", help="one real frame (FITS, or any image OpenCV / Pillow reads)")
+    st.add_argument("--length-px", type=int, default=1500,
+                    help="kept for compatibility; the brightness scale is pinned to the "
+                         "detection floor, not to this length")
+    st.add_argument("--amp", type=float, default=8.0,
+                    help="kept for compatibility; see --length-px")
     st.add_argument("--bin", type=int, default=4)
+    st.add_argument("--count", type=int, default=12,
+                    help="total draws, split evenly over the three magnitude tiers (default 12)")
+    st.add_argument("--seed", type=int, default=None,
+                    help="repeat an earlier run exactly; default = a new draw every run")
+    st.add_argument("--efficiency", action="store_true",
+                    help="measure detection efficiency vs magnitude instead of pass/fail")
+    st.add_argument("--per-mag", type=int, default=40,
+                    help="with --efficiency: draws per magnitude step (1 s each on 720p, "
+                         "8 s on a 16 MP frame)")
 
     args = ap.parse_args(argv)
 
     if args.cmd == "selftest":
-        return selftest(args.target, args.length_px, args.amp, args.bin)
+        if args.efficiency:
+            return selftest_efficiency(args.target, args.bin, args.per_mag, args.seed)
+        return selftest(args.target, args.length_px, args.amp, args.bin, args.count, args.seed)
 
     files = _collect(args.target, args.pattern)
     if not files:

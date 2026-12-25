@@ -8,14 +8,10 @@
 
 ## 运行环境
 
-| 依赖 | 版本 | 谁来装 |
-| --- | --- | --- |
-| Siril | >= `1.3.6` | 你自己。`sirilpy` 随 Siril 安装，不要自己 pip 装 |
-| opencv-python | >= `5.0.0` | 插件。第一次点开始扫描时自动 pip 装进 Siril 的 venv，装不上会弹窗告诉你怎么做 |
-| tkinter | >= `8.6` | Windows 随 Siril 自带。Linux 需要系统包 `python3-tk` |
-| numpy | 任意 | Siril 装 `sirilpy` 时带上 |
-| astropy | 任意 | 只用来解压缩 FITS：压缩的单帧图像（`.fit.fz`，含 Siril `setcompress` 保存的）和 FITSEQ 容器里第 2 帧起的压缩 HDU。没有时点开始扫描会自动 `pip install astropy` 装进 Siril 的 venv，装不上弹窗告诉你手动命令；未压缩的普通 FITS 和首帧不需要 |
-| pillow-jxl-plugin | 任意 | 只用来解码 JPEG XL（`.jxl`）：OpenCV 5.0 的构建不带 JXL 编解码器，由 Pillow 加这个插件解。扫描目标里有 `.jxl` 文件时才会在点开始扫描时自动 `pip install` 进 Siril 的 venv；其余格式不需要 |
+- Siril >= `1.3.6`
+- opencv-python >= `5.0.0`
+- astropy
+- pillow-jxl-plugin
 
 版本基线：Siril 1.4.4 / opencv 5.0.0 / tkinter 8.6。
 
@@ -118,12 +114,26 @@ Siril 能打开的单帧图像和序列，插件都能读：FITS（`.fit` / `.fi
 python meteor_scan.py scan     <目录>/lights --annotate 10
 python meteor_scan.py scan     <目录>/nightscape --sequence
 python meteor_scan.py transient <目录>/lights --group 20
-python meteor_scan.py selftest <目录>/lights/Light_0001.fit
+python meteor_scan.py selftest <目录>/lights/Light_0001.fit --seed 3 --count 24
+python meteor_scan.py selftest <目录>/lights/Light_0001.fit --efficiency --per-mag 20
 ```
 
 - `scan`：逐帧检测，加 `--sequence` 做时序过滤，`--shift <px>` 设地景平移，结果写到 `results.csv`。
 - `transient`：按组做中值堆栈再找残差，较慢，用来交叉验证“什么都没找到”。
-- `selftest`：往一张真实原图里注入一条已知亮度的轨迹，证明检测器对**你的**数据有反应。
+- `selftest`：往一张真实原图的副本里逐条注入合成流星，跑完整检测流水线，证明检测器对**你的**数据有反应。每条流星的位置、方向、长度（150–900 px）、星等随机；星等分三档各抽一次——亮星 1.5–2.5 等、中间 2.5–3.5 等、暗星 3.5–6.5 等——所以不管这张图能拍到多暗，三档的样本数都一样。宽度不是随机数，见下面的宽度模型。**亮星档全部检出才 PASS**；中间档是检出率的断崖（8 位视频上一等之内从约 90% 掉到 10%），只报告不判死；暗星档通常在这张图能拍的以下，同样只报告。`--seed` 复现同一组抽样，`--count` 控制总条数（默认 12）。
+- `selftest --efficiency`：把星等固定在 1.0 到 5.0 等共 9 档，每档抽 `--per-mag` 条（默认 40），画出这张图上的检出效率曲线。恒返回 0，它是测量不是测试。720p 帧约 1 s/条，16 MP 帧约 8 s/条。
+
+#### 合成流星的宽度与亮度
+
+流星的**亮度**按星等换算：星等每差 1 等，脊线幅度差 10^0.4 = 2.512 倍。3.0 等钉在 8σ/像素——这是在 1280×720 的 8 位视频帧上用标准预设实测的平线检出下限。沿轨迹的光变是中间亮、两端暗：中段平顶，两端各 25% 的长度内线性衰减到 60%。
+
+流星的**宽度**不随亮度变。流星发光柱的初始半径由**高度**（大气密度）和**速度**决定，Ceplecha 等（1998）给出 r₀ ∝ ρ_air^−0.25 · v^0.6；Stokan 等（2013）用窄视场相机直接测出暗流星的光学宽度随大气密度反比变化；Kaiser 等（2005）对 +9 等的暗流星多数只得到 1 m 以下的上限。取 Baggaley 的初始半径公式（Kaiser 等 2005 转引），100 km、40 km/s 处 r₀ ≈ 0.95 m。本模型按此抽高度（80–115 km）和速度（11–72 km/s），算出 r₀ 在 0.2–2.4 m 之间，再和 PSF 按平方和合成：
+
+```
+FWHM = sqrt(PSF² + (2.355 · r₀ / m_per_px)²)
+```
+
+23 mm 镜头配 4.77 µm 像素，100 km 处每像素 43 m，PSF 约 5 px（≈ 215 m）。r₀ 最大 2.4 m 时贡献 0.13 px，FWHM 从 5.000 变到 5.002。**结论是常规流星的像面宽度就是 PSF**——这和 9 张真流星图层上 11 条实测轨迹全部 2.5 binned px、亮度跨 2.7–33σ 的结果一致。宽度公式保留在代码里是为了物理自洽、也是以后给火流星建模的入口，但它对这里的测试结果没有可见影响。本模型的高度上限设在 115 km：Stokan 等（2013）在 110 km 以上测到过宽至 100 m 的轨迹（那还是 +3 等的暗流星，宽度随大气密度反比增长），那一段已超出 ρ^−0.25 的适用范围，也不在本模型抽的星等档内。
 
 | 文件 | 说明 |
 |---|---|
@@ -158,9 +168,13 @@ python meteor_scan.py selftest <目录>/lights/Light_0001.fit
 1. Gural, P. S. (2008). Algorithms and software for meteor detection. *Earth, Moon, and Planets*, 102, 269–275. https://doi.org/10.1007/s11038-007-9161-7
 1. Towner, M. C., Cupák, M., Deshayes, J., et al. (2020). Fireball streak detection with minimal CPU processing requirements. *PASA*, 37, e008. https://doi.org/10.1017/pasa.2019.48
 1. Nir, G., Zackay, B., & Ofek, E. O. (2018). Optimal and efficient streak detection in astronomical images. *The Astronomical Journal*, 156(5), 229. https://doi.org/10.3847/1538-3881/aaddff
+1. Ceplecha, Z., Borovička, J., Elford, W. G., ReVelle, D. O., Hawkes, R. L., Porubčan, V., & Šimek, M. (1998). Meteor phenomena and bodies. *Space Science Reviews*, 84(3–4), 327–471. https://doi.org/10.1023/A:1005069928850
+1. Stokan, E., Campbell-Brown, M. D., Brown, P. G., Hawkes, R. L., Doubova, M., & Weryk, R. J. (2013). Optical trail widths of faint meteors observed with the Canadian Automated Meteor Observatory. *Monthly Notices of the Royal Astronomical Society*, 433(2), 962–975. https://doi.org/10.1093/mnras/stt779
+1. Kaiser, N., Brown, P., & Hawkes, R. L. (2005). Optical trail width measurements of faint meteors. *Earth, Moon, and Planets*, 95(1–4), 579–586. https://doi.org/10.1007/s11038-005-9024-z
+1. Koten, P., Borovička, J., Spurný, P., Betlem, H., & Evans, S. (2004). Atmospheric trajectories and light curves of shower meteors. *Astronomy & Astrophysics*, 428(2), 683–690. https://doi.org/10.1051/0004-6361:20041485
 
 ---
 
 ## 许可证
 
-GPL-3.0-or-later，全文见 `LICENSE`。Siril 及其 Python 接口 `sirilpy` 同为 GPL-3.0-or-later。
+GPL-3.0-or-later，全文见 `LICENSE`。
