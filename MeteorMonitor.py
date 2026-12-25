@@ -61,10 +61,13 @@ def _sniff(conf: str) -> str:
 
 
 def _target():
+    """The plugin lives in assets/src/ inside the checkout; the root fallback keeps
+    an older flat layout working."""
     for root in _roots():
-        path = os.path.join(root, "siril_meteor_plugin.py")
-        if os.path.isfile(path):
-            return path
+        for path in (os.path.join(root, "assets", "src", "siril_meteor_plugin.py"),
+                     os.path.join(root, "siril_meteor_plugin.py")):
+            if os.path.isfile(path):
+                return path
     return None
 
 
@@ -76,8 +79,8 @@ def _run():
             "Set SIRIL_SCRIPTS_REPO to the checkout, or write that path into\n"
             f"{os.path.join(_HERE, 'MeteorMonitor.path')}"
         )
-    # meteor_scan.py sits next to the plugin; the plugin inserts its own directory too,
-    # but doing it here makes tracebacks read sanely.
+    # meteor_scan.py sits next to the plugin in assets/src/; the plugin inserts its
+    # own directory too, but doing it here makes tracebacks read sanely.
     sys.path.insert(0, os.path.dirname(target))
     runpy.run_path(target, run_name="__main__")
 

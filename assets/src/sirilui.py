@@ -731,13 +731,13 @@ class CheckBox(tk.Frame):
 
 
 def app_icon(master, size=32):
-    """Window icon: the Siril-style meteor icon shipped as a PNG in assets/.
+    """Window icon: the Siril-style meteor icon shipped as a PNG in assets/icons/.
 
-    Tk cannot read SVG; assets/icon-32.png is the rasterised copy (the vector source
-    is assets/meteor-icon.svg). Falls back to a pixel-drawn streak if the PNG is gone.
+    Tk cannot read SVG; assets/icons/icon-32.png is the rasterised copy (the vector source
+    is assets/icons/meteor-icon.svg). Falls back to a pixel-drawn streak if the PNG is gone.
     """
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "assets", f"icon-{size}.png")
+                        "..", "icons", f"icon-{size}.png")
     if os.path.exists(path):
         try:
             return tk.PhotoImage(master=master, file=path)

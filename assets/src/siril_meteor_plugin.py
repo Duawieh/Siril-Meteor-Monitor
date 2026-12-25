@@ -2892,7 +2892,7 @@ def main():
     root.withdraw()                     # no white flash before the theme lands
     UI.apply_theme(root)
     ico = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "assets", "icon.ico")
+                       "..", "icons", "icon.ico")
     if os.path.exists(ico):
         try:
             root.iconbitmap(default=ico)     # Windows picks the right size
