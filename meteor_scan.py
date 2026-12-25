@@ -66,6 +66,238 @@ def read_header(path: str, max_blocks: int = 64) -> dict:
     return hdr
 
 
+def _avg_planes(arr: np.ndarray) -> np.ndarray:
+    if arr.ndim == 3:
+        # A 3-plane RGB cube arrives as (planes, H, W) - planes vary slowest.
+        # Averaging axis 2 there collapsed (3, H, W) to (3, H), which binned
+        # to an empty array and hung residual(). Keep HWC (H, W, 3) working too.
+        arr = arr.mean(axis=2) if arr.shape[2] in (3, 4) else arr.mean(axis=0)
+    return arr
+
+
+_EVEN_PRIMARY = (
+    b"SIMPLE  =                    T / file does conform to FITS standard".ljust(80)
+    + b"BITPIX  =                    8 / array data type".ljust(80)
+    + b"NAXIS   =                    0 / number of array dimensions".ljust(80)
+    + b"EXTEND  =                    T / FITS dataset may contain extensions".ljust(80)
+    + b"END".ljust(80)
+)
+_EVEN_PRIMARY = _EVEN_PRIMARY + b" " * ((-len(_EVEN_PRIMARY)) % 2880)
+
+
+def _astropy_fits():
+    try:
+        from astropy.io import fits
+    except ImportError as e:
+        raise IOError("compressed FITS (.fit.fz) needs astropy: pip install astropy") from e
+    return fits
+
+
+def _decode_hdu(fits, blob: bytes, want_image: bool):
+    """One HDU blob (primary or BINTABLE, exactly as stored) -> (data, header)."""
+    import io
+    buf = io.BytesIO(blob)
+    with fits.open(buf, memmap=False) as hdul:
+        for hdu in hdul:
+            try:
+                data = hdu.data
+            except Exception:           # noqa: BLE001 - a broken extension, try the next
+                continue
+            if data is None or np.ndim(data) < 2 or np.size(data) == 0:
+                continue
+            if want_image and not isinstance(hdu, (fits.PrimaryHDU, fits.ImageHDU,
+                                                   fits.CompImageHDU)):
+                continue
+            hdr = {k: str(v) for k, v in hdu.header.items()}
+            return data, hdr
+    return None, {}
+
+
+def _read_fits_compressed(path: str):
+    """Decode a tile-compressed FITS (.fit.fz / fpack) with astropy.
+
+    Such a file has no image in its primary HDU: an empty primary (NAXIS=0)
+    followed by a ZIMAGE BINTABLE, or the BINTABLE itself. numpy cannot
+    decode it; astropy can. Only imported when such a file is actually read.
+    """
+    fits = _astropy_fits()
+    with fits.open(path, memmap=False) as hdul:
+        for hdu in hdul:
+            try:
+                data = hdu.data
+            except Exception:           # noqa: BLE001 - a broken extension, try the next
+                continue
+            if data is None or np.ndim(data) < 2 or np.size(data) == 0:
+                continue
+            hdr = {k: str(v) for k, v in hdu.header.items()}
+            return np.asarray(_avg_planes(np.asarray(data, dtype=np.float32)),
+                              dtype=np.float32), hdr
+    raise ValueError("no image data in FITS file")
+
+
+# ---------------------------------------------------------------- FITSEQ (single-file sequence)
+# Siril's "FITS sequence" container: one file holding every frame as its own
+# HDU. Frame 1 is an uncompressed primary image, frames 2..N are RICE-compressed
+# BINTABLE extensions (ZIMAGE=T). The extension can be .fit, .fits or .fit.fz
+# (fz = compression on). It is NOT a tile-compressed single image: the file is
+# a sequence, and astropy cannot be pointed at it (walking 36 000 HDUs lazily
+# takes minutes and the header offsets are not where a random access expects
+# them). The index below is the walk itself: header size + data size per HDU,
+# ~1.6 s for 36 000 HDUs on a 66 GB file. Each frame is then read on its own:
+# uncompressed data with numpy, a compressed HDU as a 2-HDU file that astropy
+# decodes in ~60 ms.
+
+_FITSEQ_CACHE: dict = {}
+_FITSEQ_CACHE_MAX = 8
+
+
+def _fits_header_at(fh, start: int):
+    """(cards, header_end) of the header starting at `start`; END included."""
+    fh.seek(start)
+    cards = []
+    pos = start
+    while True:
+        block = fh.read(2880)
+        if len(block) < 2880:
+            raise ValueError(f"FITS header truncated at byte {pos}")
+        for i in range(0, 2880, 80):
+            card = block[i:i + 80]
+            if card[:3] == b"END":
+                return cards, pos + i + 80
+            cards.append(card)
+        pos += 2880
+
+
+def _card_kv(card: bytes):
+    if len(card) < 10 or card[8:10] != b"= ":
+        return None, None
+    key = card[:8].decode("ascii", "replace").strip()
+    val = card[10:].split(b"/", 1)[0].decode("ascii", "replace").strip().strip("' ")
+    return key, val
+
+
+def _fits_kv(cards) -> dict:
+    out = {}
+    for c in cards:
+        k, v = _card_kv(c)
+        if k:
+            out[k] = v
+    return out
+
+
+def fitseq_index(path: str) -> list:
+    """[(start, hdr_end, end)] per image HDU of a FITSEQ file, cached.
+
+    Same HDUs Siril shows as frames: its _find_hdus() skips the auxiliary
+    tables (ICCProfile, Thumbnail, HDRLET, WCS, D2IM) and keeps every
+    NAXIS >= 2 HDU with data. `end` is the HDU's last byte + 1 (2880-aligned).
+    Only the byte ranges are kept: a 36 000-frame container has 36 000 HDUs
+    and their headers would sit in memory for the whole scan (30 MB+) for a
+    single scan. read_fitseq_frame() re-reads one header - one 2880 B block.
+    """
+    st = os.stat(path)
+    key = os.path.normcase(os.path.abspath(path))
+    sig = (int(st.st_size), int(st.st_mtime))
+    hit = _FITSEQ_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    out = []
+    with open(path, "rb") as fh:
+        pos = 0
+        while pos + 2880 <= sig[0]:
+            cards, end_pos = _fits_header_at(fh, pos)
+            hdr_end = pos + ((end_pos - pos + 2879) // 2880) * 2880
+            kv = _fits_kv(cards)
+            try:
+                naxis = int(kv.get("NAXIS", "0") or 0)
+                bitpix = int(kv.get("BITPIX", "0") or 0)
+                pcount = int(kv.get("PCOUNT", "0") or 0)
+                gcount = int(kv.get("GCOUNT", "1") or 1)
+                dims = [int(kv.get(f"NAXIS{i}", "0") or 0) for i in range(1, naxis + 1)]
+            except ValueError:
+                raise ValueError("FITSEQ 头关键字无效") from None
+            nbytes = 0
+            if naxis > 0 and all(d > 0 for d in dims):
+                n = abs(bitpix) // 8
+                for d in dims:
+                    n *= d
+                nbytes = (n + pcount) * gcount
+            end = hdr_end + ((nbytes + 2879) // 2880) * 2880 if nbytes > 0 else hdr_end
+            ext = kv.get("EXTNAME", "")
+            skip = ext.startswith(("ICCProfile", "Thumbnail", "HDRLET", "WCS", "D2IM"))
+            if not skip and naxis >= 2 and nbytes > 0:
+                out.append((pos, hdr_end, end))
+            if end <= pos:
+                break
+            pos = end
+    _FITSEQ_CACHE[key] = (sig, out)
+    while len(_FITSEQ_CACHE) > _FITSEQ_CACHE_MAX:
+        _FITSEQ_CACHE.pop(next(iter(_FITSEQ_CACHE)))
+    return out
+
+
+def _hdu_kv_at(fh, start: int) -> dict:
+    cards, _end = _fits_header_at(fh, start)
+    return _fits_kv(cards)
+
+
+def _hdu_bytes(fh, start: int, end: int) -> bytes:
+    fh.seek(start)
+    blob = fh.read(end - start)
+    if len(blob) != end - start:
+        raise IOError(f"short read in FITSEQ at byte {start}: {len(blob)}/{end - start}")
+    return blob
+
+
+def _fits_image_from_buffer(raw: bytes, dims, bitpix: int, bscale, bzero):
+    """Uncompressed image bytes (FITS order: first axis fastest) -> 2-D float32."""
+    buf = np.frombuffer(raw, dtype=np.dtype(_DTYPE[bitpix]), count=int(np.prod(dims)))
+    if buf.size != int(np.prod(dims)):
+        raise IOError(f"short read: got {buf.size} of {int(np.prod(dims))} px")
+    arr = _avg_planes(buf.reshape(dims[::-1]))
+    if bscale != 1 or bzero != 0:
+        arr = arr.astype(np.float32) * bscale + bzero
+    return np.asarray(arr, dtype=np.float32)
+
+
+def read_fitseq_frame(path: str, index: int, binning: int | None = None):
+    """One frame of a FITSEQ container -> (array, header, kind).
+
+    A compressed HDU is decoded by astropy from the HDU bytes alone, glued
+    behind an empty primary: that is a valid 2-HDU file, so astropy never
+    walks the 36 000 HDUs of the real container.
+    """
+    idx = fitseq_index(path)
+    if not 0 <= index < len(idx):
+        raise IndexError(f"frame {index} out of range (container has {len(idx)} frames)")
+    start, hdr_end, end = idx[index]
+    with open(path, "rb") as fh:
+        kv = _hdu_kv_at(fh, start)
+        compressed = (kv.get("XTENSION", "").upper() == "BINTABLE"
+                      or kv.get("ZIMAGE", "").upper() == "T" or "ZCMPTYPE" in kv)
+        if compressed:
+            raw = _hdu_bytes(fh, start, end)
+        else:
+            naxis = int(kv.get("NAXIS", "0") or 0)
+            dims = [int(kv.get(f"NAXIS{i}", "0") or 0) for i in range(1, naxis + 1)]
+            bitpix = int(kv["BITPIX"])
+            nbytes = int(np.prod(dims)) * (abs(bitpix) // 8)
+            raw = _hdu_bytes(fh, hdr_end, hdr_end + nbytes)
+    if compressed:
+        data, hdr = _decode_hdu(_astropy_fits(), _EVEN_PRIMARY + raw, True)
+        if data is None:
+            raise ValueError(f"frame {index}: compressed HDU did not decode")
+        a = np.asarray(_avg_planes(np.asarray(data, dtype=np.float32)), dtype=np.float32)
+    else:
+        a = _fits_image_from_buffer(raw, dims, bitpix,
+                                    float(kv.get("BSCALE", 1) or 1),
+                                    float(kv.get("BZERO", 0) or 0))
+        hdr = kv
+    if binning:
+        a = bin_array(a, binning)
+    return a, hdr, "fitseq"
+
+
 def read_fits(path: str):
     """Read a FITS image. 3-D data (RGB) is averaged to 2-D. Returns float32 array + header."""
     hdr = read_header(path)
@@ -73,9 +305,15 @@ def read_fits(path: str):
         with open(path, "rb") as fh:
             head = fh.read(16)
         raise ValueError(f"not a FITS file (first bytes: {head!r})")
+    naxis = int(hdr.get("NAXIS", 0) or 0)
+    dims = [int(hdr.get(f"NAXIS{i}", 0) or 0) for i in range(1, naxis + 1)]
+    if (hdr.get("ZIMAGE", "").upper() == "T"
+            or hdr.get("XTENSION", "").upper() == "BINTABLE"
+            or naxis == 0 or not dims or min(dims) <= 0):
+        # Tile-compressed FITS: the pixels live in a compressed BINTABLE, not
+        # as a plain image in the primary HDU.
+        return _read_fits_compressed(path)
     bitpix = int(hdr["BITPIX"])
-    naxis = int(hdr["NAXIS"])
-    dims = [int(hdr[f"NAXIS{i}"]) for i in range(1, naxis + 1)]
     dt = np.dtype(_DTYPE[bitpix])
     npx = int(np.prod(dims))
     with open(path, "rb") as fh:
@@ -85,8 +323,7 @@ def read_fits(path: str):
         raise IOError(f"short read: {path} ({buf.size}/{npx} px)")
     # FITS is column-major: the first axis varies fastest.
     arr = buf.reshape(dims[::-1])
-    if arr.ndim == 3:
-        arr = arr.reshape(arr.shape[0], arr.shape[1], -1).mean(axis=2)
+    arr = _avg_planes(arr)
     bscale = float(hdr.get("BSCALE", 1) or 1)
     bzero = float(hdr.get("BZERO", 0) or 0)
     if bscale != 1 or bzero != 0:
@@ -254,11 +491,31 @@ def load_binned(path: str, binning: int = 4) -> tuple[np.ndarray, dict]:
     return bin_array(a, binning), hdr
 
 
+def _load_pillow(path: str) -> np.ndarray:
+    """Decode with Pillow: the fallback for what OpenCV's build cannot read.
+
+    OpenCV 5.0 has no JPEG XL decoder; Pillow reads JXL once pillow-jxl-plugin
+    is installed (the plugin pip-installs it when the target is a .jxl file).
+    Colour is averaged and alpha dropped, the same 2-D shape cv2's path gives.
+    """
+    try:
+        import pillow_jxl  # noqa: F401 - registers the JPEG XL opener with Pillow
+    except ImportError:
+        pass
+    from PIL import Image
+    with Image.open(path) as im:
+        if im.mode in ("P", "PA", "1", "CMYK", "YCbCr", "LAB", "HSV"):
+            im = im.convert("RGB")
+        return np.asarray(im)
+
+
 def load_any(path: str, binning: int = 4) -> tuple[np.ndarray, dict, str]:
-    """FITS first, then any image OpenCV can read (16-bit TIFF, PNG, ...).
+    """FITS first, then any image OpenCV or Pillow can read.
 
     Siril sequences are usually FITS, but a sequence built from exported TIFFs is
     perfectly legal and used to (validly) kill the whole scan with KeyError: BITPIX.
+    The formats Siril itself opens are covered: FITS (incl. .fit.fz), BMP, JPEG,
+    JPEG XL, PNG, TIFF and Netpbm (.ppm/.pnm/.pgm).
     """
     try:
         a, hdr = read_fits(path)
@@ -274,14 +531,32 @@ def load_any(path: str, binning: int = 4) -> tuple[np.ndarray, dict, str]:
         except Exception:               # noqa: BLE001
             img = None
         if img is None:
-            raise IOError(f"{os.path.basename(path)}: not FITS ({fits_err}) and not a "
-                          f"readable image") from fits_err
-        a = img.astype(np.float32)
+            try:
+                img = _load_pillow(path)
+            except Exception:           # noqa: BLE001 - Pillow not installed / no decoder
+                img = None
+        if img is None:
+            if "needs astropy" in str(fits_err):
+                raise
+            hint = ""
+            if os.path.splitext(path)[1].lower() == ".jxl":
+                import importlib.util
+                if importlib.util.find_spec("pillow_jxl") is None:
+                    hint = "; JPEG XL needs pillow-jxl-plugin: pip install pillow-jxl-plugin"
+            raise IOError(f"{fits_err}; not a readable image either{hint}") from fits_err
+        raw = np.asarray(img)
+        a = raw.astype(np.float32)
         if a.ndim == 3:
-            a = a[..., :3].mean(axis=2)
+            if a.shape[2] == 2:             # gray + alpha: keep the gray plane
+                a = a[..., 0]
+            else:
+                a = a[..., :3].mean(axis=2)
         # 8-bit input: the noise model is not Gaussian any more (quantisation, JPEG,
         # an already stretched stack). Say so instead of returning confident nonsense.
-        bit8 = float(a.max()) <= 255.5
+        # Only integer samples can be "8-bit": a float TIFF/PNG whose values happen
+        # to sit below 255 is real floating-point data, not a quantised bitmap.
+        bit8 = (np.issubdtype(raw.dtype, np.integer)
+                and float(a.max()) <= 255.5)
         return bin_array(a, binning), {"_BIT8": "1" if bit8 else "0"}, "image"
 
 
@@ -909,11 +1184,21 @@ def prepare_frame(path: str, p: Params) -> dict:
     return dict(path=path, header=hdr, kind=kind, sigma=sig, shape=b.shape, nr=nr, b=b)
 
 
+def prepare_fitseq_frame(path: str, index: int, p: Params) -> dict:
+    """prepare_frame() for one frame of a FITSEQ container.
+
+    The container holds every frame; `index` is the 0-based frame (HDU) number.
+    """
+    a, hdr, kind = read_fitseq_frame(path, index, p.binning)
+    nr, sig = residual(a, p)
+    return dict(path=path, header=hdr, kind=kind, sigma=sig, shape=a.shape, nr=nr, b=a,
+                frame=index)
+
+
 def prepare_array(arr, p: Params) -> dict:
-    """prepare_frame() for pixel data handed over by Siril (FITSEQ / SER)."""
+    """prepare_frame() for pixel data handed over by Siril (SER / other)."""
     a = np.asarray(arr, dtype=np.float32)
-    if a.ndim == 3:
-        a = a.reshape(a.shape[0], a.shape[1], -1).mean(axis=2)
+    a = _avg_planes(a)
     b = bin_array(a, p.binning)
     nr, sig = residual(b, p)
     return dict(path=None, header={}, kind="ipc", sigma=sig, shape=b.shape, nr=nr, b=b)
@@ -929,7 +1214,11 @@ def scan_frame(path: str, min_len_px: int = 192, p: Params | None = None,
     p = p or Params()
     if prep is None:
         prep = prepare_frame(path, p)
-    nr, sig, hdr, kind = prep["nr"], prep["sigma"], prep["header"], prep["kind"]
+    return _scan_prepared(path, min_len_px, p, prep, prep["header"], prep["kind"])
+
+
+def _scan_prepared(path, min_len_px, p, prep, hdr, kind):
+    nr, sig = prep["nr"], prep["sigma"]
     min_len = max(int(round(min_len_px / p.binning)), 8)
     cands = detect_lines(nr, min_len, p, b=prep.get("b"))
     for c in cands:
@@ -941,6 +1230,26 @@ def scan_frame(path: str, min_len_px: int = 192, p: Params | None = None,
         warn = "8-bit bitmap: quantisation and JPEG artefacts break the noise model"
     return dict(path=path, header=hdr, kind=kind, warn=warn, sigma=sig,
                 shape=prep["shape"], candidates=cands)
+
+
+def scan_fitseq_frame(path: str, index: int, min_len_px: int = 192,
+                      p: Params | None = None, prep: dict | None = None) -> dict:
+    """Run the linear detector on one frame of a FITSEQ container.
+
+    `path` is the container, `index` the 0-based frame (not the file number).
+    `prep` is what prepare_fitseq_frame() returned for the same frame.
+    """
+    p = p or Params()
+    if prep is None:
+        prep = prepare_fitseq_frame(path, index, p)
+    hdr = prep["header"]
+    r = _scan_prepared(None, min_len_px, p, prep, hdr, prep["kind"])
+    r["frame"] = index
+    # FITS 8-bit image: no dynamic range left for the robust noise model. Not
+    # the JPEG case of the bitmap warning above, so its own wording.
+    if str(hdr.get("BITPIX", "")).strip() == "8":
+        r["warn"] = "8-bit FITS: quantisation breaks the noise model"
+    return r
 
 
 # ------------------------------------------------------------------- sequence filter

@@ -15,8 +15,9 @@ Design notes
   the first scan, and the per-frame file list is fetched only when a scan starts (one
   IPC round-trip per frame; 600 at launch is a second of nothing happening).
 * Reading frames by filename is faster than pulling pixels over the socket and sees
-  the original file rather than a processed buffer. Falls back to
-  get_seq_frame_pixeldata() for FITSEQ / SER.
+  the original file rather than a processed buffer. A FITSEQ (one file holding every
+  frame as its own HDU) is read straight from that file one HDU at a time
+  (meteor_scan.read_fitseq_frame). Falls back to get_seq_frame_pixeldata() for SER.
 * Scanning runs in worker threads; Tk is only touched from the main thread via
   root.after(). Read-only: nothing is written back to Siril.
 * Two scopes. 仅单帧 detects frame by frame. 应用到序列 adds
@@ -73,7 +74,7 @@ except ImportError:                     # some minimal python builds ship withou
     UI = None
     HAVE_TK = False
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 MAX_WORKERS = 3
 
 # Background (DBE) interpolation choices shown in the UI -> meteor_scan.Params.interp
@@ -207,13 +208,24 @@ class Target:
     Only resolved when a scan actually starts. For a sequence the file list is
     deferred as well: resolving 600 names costs 600 IPC calls, so it happens in
     the scan worker, not while the window opens.
+
+    Three ways a sequence's pixels can be reached, in order of preference:
+    * regular sequence: one file per frame (`paths`, from Siril);
+    * FITSEQ: one container file holding every frame (`container`, plus each
+      frame's HDU index = the frame's filenum, see ensure_paths);
+    * SER / anything else: pixels pulled from Siril frame by frame (`pixel`).
     """
 
-    def __init__(self, kind, label, paths, frames=None):
+    def __init__(self, kind, label, paths, frames=None, seq_type=None,
+                 seqname=None):
         self.kind = kind                # 'sequence' | 'image'
         self.label = label
         self.paths = paths              # list[str] or None until resolved / pixel mode
         self.frames = frames if frames is not None else (list(range(len(paths or []))))
+        self.seq_type = seq_type        # sirilpy SequenceType value, None = unknown
+        self.seqname = seqname          # the S-line name (may carry a directory)
+        self.container = None           # FITSEQ container path once located
+        self.hdus = None                # frame index -> HDU index in the container
         # 'pixel' is only set once resolution actually failed: a sequence starts
         # out unknown, not in fallback mode.
         self.pixel = False
@@ -221,11 +233,55 @@ class Target:
     def __len__(self):
         return len(self.paths) if self.paths is not None else len(self.frames)
 
+    def _fitseq(self, siril):
+        """Locate the FITSEQ container. True when the frames can be read from it."""
+        wd = None
+        try:
+            wd = siril.get_siril_wd()
+        except Exception:               # noqa: BLE001 - older sirilpy
+            wd = None
+        cont = _locate_container(self.seqname or self.label, wd or os.getcwd(),
+                                 SEQ_FITSEQ)
+        if not cont:
+            return False
+        try:
+            n_hdu = len(core().fitseq_index(cont))
+        except Exception:               # noqa: BLE001 - truncated / corrupt header
+            n_hdu = -1
+        if n_hdu <= 0:
+            # A known FITSEQ whose container has no readable index (truncated or
+            # corrupt) keeps the container: then every frame fails in
+            # read_fitseq_frame() with the container named, which is the truth.
+            # Falling back to pixel mode would hide that behind a Siril IPC error.
+            if self.seq_type != SEQ_FITSEQ:
+                return False
+        elif any(i < 0 or i >= n_hdu for i in self.frames):
+            # For a FITSEQ Siril maps frame i to the HDU with the same number as
+            # the frame's filenum; readseqfile() writes I lines 0..n-1 for a
+            # sequence without a selection, so the two agree. A frame beyond the
+            # container means the index is not the filenum (a filtered
+            # sequence): pixel mode.
+            return False
+        self.container = cont
+        self.hdus = {i: i for i in self.frames}
+        return True
+
     def ensure_paths(self, siril, on_progress=None, cancel=None):
-        """Resolve the sequence's per-frame filenames. False -> pixel mode."""
-        if self.paths is not None:
+        """Resolve how to reach the frames.
+
+        Returns True when each frame has a file (regular sequence -> `paths`,
+        FITSEQ -> `container`); False -> pixels from Siril (`pixel`).
+        """
+        if self.paths is not None or self.container is not None:
             return True
         if self.pixel or siril is None or self.kind != "sequence":
+            return False
+        if self.seq_type == SEQ_FITSEQ:
+            # No per-frame files at all: every frame is an HDU of the container.
+            # Without the container there is nothing to read from disk -> pixels.
+            if self._fitseq(siril):
+                return True
+            self.pixel = True
             return False
         paths = []
         n = len(self.frames)
@@ -234,18 +290,32 @@ class Target:
                 return False
             try:
                 fn = siril.get_seq_frame_filename(i)
-            except Exception:           # noqa: BLE001 - FITSEQ/SER have none at all
-                self.pixel = True
-                return False
+            except Exception:           # noqa: BLE001 - SER / no per-frame files
+                paths = None
+                break
             paths.append(fn)
             if on_progress is not None and (k % 20 == 0 or k == n - 1):
                 on_progress(k + 1, n)
-        if all(paths) and len({os.path.basename(p) for p in paths}) == len(paths):
-            self.paths = paths
-            # frames stay as given: a one-frame target of a sequence carries
-            # the frame's real index, not 0.
+        if paths is not None and all(paths) and \
+                len({os.path.basename(p) for p in paths}) == len(paths):
+            # A sequence whose type was not reported (older sirilpy) is a FITSEQ
+            # when get_seq_frame_filename() returns a synthesized name
+            # (seqname_<i>.ext) that is not on disk; its frames are HDUs of the
+            # container. A regular sequence keeps the file list even if a
+            # frame's file has gone missing: it is reported as a failed frame,
+            # like any unreadable one.
+            suspect = (self.seq_type is None
+                       and not any(os.path.isfile(p) for p in paths))
+            if suspect and self._fitseq(siril):
+                return True
+            if self.seq_type != SEQ_SER or not suspect:
+                self.paths = paths
+                # frames stay as given: a one-frame target of a sequence carries
+                # the frame's real index, not 0.
+                return True
+        if self.seq_type is None and self._fitseq(siril):
             return True
-        # FITSEQ / SER: no per-frame files -> pixel-data fallback
+        # SER / anything else: pixel-data fallback
         self.pixel = True
         return False
 
@@ -309,11 +379,32 @@ def sequence_open(siril):
             return False
 
 
+def _fitseq_field(siril, info):
+    """(container path, frame number in it) for a FITSEQ on screen, else None.
+
+    For a FITSEQ Siril reports a frame "filename" that does not exist
+    (seqname_<i><ext>): the frame is an HDU inside the container file. The
+    label / shift hint get the container (its first header carries the FITS
+    keywords) instead of a fictional path.
+    """
+    if info is None or info.get("type") != SEQ_FITSEQ:
+        return None
+    try:
+        wd = siril.get_siril_wd()
+    except Exception:                   # noqa: BLE001
+        wd = None
+    cont = _locate_container(info.get("seqname") or "", wd or os.getcwd(), SEQ_FITSEQ)
+    if not cont:
+        return None
+    return cont
+
+
 def peek_target(siril):
     """(is_sequence, image filename) for what Siril has open right now.
 
     The label is deliberately not "sequence X, N frames": before the user opts
-    into the sequence mode we only show the frame that is on screen.
+    into the sequence mode we only show the frame that is on screen. For a
+    FITSEQ the "filename" is the container file, since the frames have none.
     """
     if siril is None:
         return False, None
@@ -324,7 +415,12 @@ def peek_target(siril):
     except Exception:                   # noqa: BLE001 - sequence mode has no single image
         fn = None
     if fn is None and is_seq:
-        st = _seq_state(siril)
+        info = _seq_info(siril)
+        if info is not None and info.get("type") == SEQ_FITSEQ:
+            cont = _fitseq_field(siril, info)
+            if cont:
+                return True, cont
+        st = (info["number"], info["index"]) if info is not None else None
         if st is None:                  # fall back to the documented (slow) call
             try:
                 seq = siril.get_seq()
@@ -363,7 +459,9 @@ def resolve_target(siril) -> Target | None:
                 n = 0
         if n > 0:
             name = (info.get("seqname") if info else "") or ""
-            return Target("sequence", _seq_base_name(name), None, list(range(n)))
+            return Target("sequence", _seq_base_name(name), None, list(range(n)),
+                          seq_type=info.get("type") if info else None,
+                          seqname=name)
     try:
         fn = siril.get_image_filename()
     except Exception:                   # noqa: BLE001
@@ -430,6 +528,38 @@ def _smm_stems(kind, seq_label, frame_file, seq_mode):
                 else os.path.splitext(os.path.basename(frame_file))[0])
         if stem and stem not in stems:
             stems.append(stem)
+    return stems
+
+
+def _strip_seq_ext(name):
+    """File name without its FITS extension; .fit.fz is cut as one extension."""
+    low = name.lower()
+    for ext in _FITSEQ_EXTS:
+        if low.endswith(ext) and len(name) > len(ext):
+            return name[:len(name) - len(ext)]
+    return os.path.splitext(name)[0]
+
+
+def _fitseq_stems(seq_label, container, frames, seq_mode):
+    """The .smm stem(s) of a FITSEQ result, best first.
+
+    With 应用到序列 on the whole sequence is scanned and cached under the
+    sequence name (avitest.smm), like any other sequence. With it off only
+    one frame is scanned: frames of a FITSEQ have no files of their own, so
+    the cache is named after the container and the frame number
+    (avitest_0004.smm, 1-based, 4 digits) - never the sequence's own .smm,
+    and never the loose frame file's name, which the container's header may
+    repeat.
+    """
+    stems = []
+    base = _strip_seq_ext(os.path.basename(container)) if container else ""
+    if seq_mode:
+        lab = _seq_base_name(seq_label or "")
+        for stem in (lab, base):
+            if stem and stem not in stems:
+                stems.append(stem)
+    elif container and frames and base:
+        stems.append(f"{base}_{int(frames[0]) + 1:04d}")
     return stems
 
 
@@ -860,21 +990,37 @@ def smm_path(directory, stem):
     return os.path.join(directory, stem + SMM_EXT) if directory and stem else None
 
 
-def write_smm(path, kind, label, directory, files, frame_cands, params, meta=None):
+def write_smm(path, kind, label, directory, files, frame_cands, params, meta=None,
+              fitseq=False, names=None):
     """Write the cache. `files` maps frame index -> file name or None (pixel
-    mode); `frame_cands` maps frame index -> the frame's candidate list."""
+    mode); `frame_cands` maps frame index -> the frame's candidate list.
+
+    `fitseq` = every frame came from one container file: its size and mtime
+    are recorded once (signature {"0": [...]}) instead of once per frame.
+    `names` maps frame index -> the display name of a frame that has no file
+    of its own (a FITSEQ frame), so a loaded cache shows the same name.
+    """
     frames = {}
     for i, cands in frame_cands.items():
         if not cands:
             continue
         key = str(int(i))
-        frames[key] = dict(file=files.get(i), cands=cands)
+        ent = dict(file=files.get(i), cands=cands)
+        if names and names.get(i):
+            ent["name"] = names[i]
+        frames[key] = ent
+    if fitseq:
+        cont = next((f for f in files.values() if f), None)
+        sig = {"0": _file_signature(cont)}
+        tgt_files = {"0": cont}
+    else:
+        sig = {str(i): (_file_signature(f) if f else None) for i, f in files.items()}
+        tgt_files = {str(i): f for i, f in files.items()}
     doc = dict(format=SMM_FORMAT,
                plugin_version=VERSION,
                target=dict(kind=kind, label=label, directory=directory,
-                           count=len(files), files={str(i): f for i, f in files.items()}),
-               signature={str(i): (_file_signature(f) if f else None)
-                          for i, f in files.items()},
+                           count=len(files), files=tgt_files),
+               signature=sig,
                params=dataclasses.asdict(params),
                meta=meta or {},
                frames=frames)
@@ -927,6 +1073,36 @@ def smm_signature_ok(doc, files):
     return True, None
 
 
+def _fitseq_signature_ok(doc, container, files):
+    """(ok, reason) for a cache written from a FITSEQ container.
+
+    The cache is bound to the container file alone: signature {"0": [size,
+    mtime]} instead of one entry per frame (every frame is that one file).
+    The container must still be the same file, and the cache must have been
+    made from the same frames: the whole sequence, or that very frame.
+    """
+    sig = doc.get("signature") or {}
+    now = _file_signature(container)
+    if "0" in sig and len(sig) == 1:
+        if sig.get("0") is not None and list(sig["0"]) != now:
+            return False, "容器在缓存生成后被改动过"
+    else:
+        old = {int(k): v for k, v in sig.items()}
+        if set(old) != set(files):
+            return False, "帧的数量或编号与缓存不一致"
+        for v in old.values():
+            if v != now:
+                return False, "容器在缓存生成后被改动过"
+    n_doc = int((doc.get("target") or {}).get("count") or 0)
+    if n_doc and n_doc != len(files):
+        return False, "帧的数量或编号与缓存不一致"
+    if len(files) == 1:
+        old_slots = [int(k) for k in (doc.get("frames") or {})]
+        if old_slots and old_slots[0] not in files:
+            return False, "帧的编号与缓存不一致"
+    return True, None
+
+
 def find_smm(directory, stems):
     """The first existing .smm for one of `stems` in `directory`, else None."""
     if not directory or not os.path.isdir(directory):
@@ -972,8 +1148,121 @@ def scan_one(job):
         return i, dict(path=path, sigma=0.0, candidates=[], error=f"{type(e).__name__}: {e}")
 
 
+def scan_fitseq_one(job):
+    """Worker: one frame of a FITSEQ container -> (index, result dict).
+
+    `i` is the sequence frame index, `hdu` its image HDU in the container.
+    The result's `path` is the container: there is no per-frame file, and
+    _add_rows() names the table cell after the frame's own header name.
+    """
+    i, path, hdu, min_len_px, params = job
+    try:
+        M = core()
+        prep = M.prepare_fitseq_frame(path, hdu, params)
+        name = _fits_cell(hdu, path, prep["header"])
+        r = M.scan_fitseq_frame(path, hdu, min_len_px, params, prep=prep)
+        r["path"] = path
+        r["name"] = name
+        r["nr"] = prep["nr"]
+        return i, r
+    except Exception as e:              # noqa: BLE001 - same contract as scan_one
+        # Name the failure like a readable frame: the HDU header is still
+        # there when only the data block is corrupt.
+        try:
+            M = core()
+            with open(path, "rb") as fh:
+                kv = M._hdu_kv_at(fh, M.fitseq_index(path)[hdu][0])
+            name = _fits_cell(hdu, path, kv)
+        except Exception:               # noqa: BLE001 - name is cosmetic
+            name = _fits_cell(hdu, path, None)
+        return i, dict(path=path, frame=hdu, name=name, sigma=0.0, candidates=[],
+                       error=f"{type(e).__name__}: {e}")
+
+
+def _ensure_fitseq_reader(status=None):
+    """astropy is needed to decompress FITSEQ frames (frames 2..N are RICE
+    BINTABLEs). Only asked for when a FITSEQ scan actually starts, so a plain
+    FITS user never sees a pip install."""
+    try:
+        import astropy  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if status:
+        status("FITSEQ 需要 astropy，正在安装 astropy …")
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "astropy"],
+                           capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        raise CoreUnavailable("安装 astropy 超时（15 分钟）。手动执行：\n"
+                              f"  {sys.executable} -m pip install astropy") from None
+    if r.returncode != 0:
+        tail = "\n".join((r.stderr or r.stdout or "").strip().splitlines()[-8:])
+        raise CoreUnavailable(
+            f"安装 astropy 失败。手动执行下面的命令后重试：\n\n"
+            f"  {sys.executable} -m pip install astropy\n\n{tail}") from None
+    importlib.invalidate_caches()
+    sys.path_importer_cache.clear()
+    try:
+        import astropy  # noqa: F401
+    except ImportError:
+        raise CoreUnavailable("astropy 已安装但仍无法导入：重启 Siril 后重试。") from None
+
+
+def _ensure_jxl_reader(status=None):
+    """Pillow's JPEG XL opener (pillow-jxl-plugin) is what decodes .jxl; OpenCV
+    5.0's build has no JXL codec. Only asked for when the target is a .jxl
+    file, so a FITS / PNG / TIFF user never sees a pip install."""
+    try:
+        import pillow_jxl  # noqa: F401
+        return
+    except ImportError:
+        pass
+    try:
+        # a Pillow built with a native JXL codec registers the extension itself
+        from PIL import Image
+        if ".jxl" in Image.registered_extensions():
+            return
+    except Exception:                   # noqa: BLE001 - Pillow missing: pip install below
+        pass
+    if status:
+        status("JPEG XL 需要 pillow-jxl-plugin，正在安装 …")
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "pillow-jxl-plugin"],
+                           capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        raise CoreUnavailable("安装 pillow-jxl-plugin 超时（15 分钟）。手动执行：\n"
+                              f"  {sys.executable} -m pip install pillow-jxl-plugin") from None
+    if r.returncode != 0:
+        tail = "\n".join((r.stderr or r.stdout or "").strip().splitlines()[-8:])
+        raise CoreUnavailable(
+            f"安装 pillow-jxl-plugin 失败。手动执行下面的命令后重试：\n\n"
+            f"  {sys.executable} -m pip install pillow-jxl-plugin\n\n{tail}") from None
+    importlib.invalidate_caches()
+    sys.path_importer_cache.clear()
+    try:
+        import pillow_jxl  # noqa: F401
+    except ImportError:
+        raise CoreUnavailable(
+            "pillow-jxl-plugin 已安装但仍无法导入：重启 Siril 后重试。") from None
+
+
+def _fits_cell(frame, path, header):
+    """The 文件 column (and the error prefix) for a FITSEQ frame.
+
+    A FITSEQ frame has no file of its own; Siril numbers frames from 1, and
+    the frame's HDU header carries the original frame file name (FILENAME)
+    when the container was made from files. "<container> #<n>" is used when
+    it does not.
+    """
+    name = str((header or {}).get("FILENAME", "") or "").strip().strip("'")
+    if name:
+        return os.path.basename(name)
+    return f"{os.path.basename(path or '?')} #{int(frame) + 1}"
+
+
 def scan_frame_array(job):
-    """Fallback worker: pixel data handed over by Siril (FITSEQ / SER)."""
+    """Fallback worker: pixel data handed over by Siril (SER / no files on disk)."""
     i, arr, min_len_px, params = job
     try:
         M = core()
@@ -1021,6 +1310,7 @@ class Plugin:
         self._cache_stale = ""            # why a .smm was not used, if one was found
         self._cache_stems_now = []
         self._scanned_seq_mode = False    # the results came from a mode-on scan
+        self._scanned_fitseq = False      # ... and from a FITSEQ container (frames = HDUs)
         self._last_is_seq, self._last_fn = False, None
         # a click on a row of a frame Siril is not showing: filled in when the
         # user gets there (see _pending_goto)
@@ -1372,8 +1662,22 @@ class Plugin:
         self._shift_auto = shift_hint
         self._last_is_seq, self._last_fn = is_seq, fn
         if fn:
-            self.lbl_target.configure(text=self._short(os.path.basename(fn)), fg=UI.FG)
-            self._set_status(f"Siril 当前打开的是{'序列' if is_seq else '单帧图像'}")
+            label = os.path.basename(fn)
+            what = "序列" if is_seq else "单帧图像"
+            if is_seq and self.siril is not None:
+                # A FITSEQ on screen: the "file" is the container, the frame is
+                # an HDU inside it. Say which frame so the label is not just the
+                # container name.
+                try:
+                    info = _seq_info(self.siril)
+                except Exception:           # noqa: BLE001
+                    info = None
+                if info is not None and info.get("type") == SEQ_FITSEQ:
+                    idx = info.get("index", -1)
+                    if idx >= 0:
+                        label = f"{label} · 第 {idx + 1} 帧"
+            self.lbl_target.configure(text=self._short(label), fg=UI.FG)
+            self._set_status(f"Siril 当前打开的是{what}")
             if shift_hint and not self._shift_user:
                 _drift, sug, note = shift_hint
                 if sug > 0:
@@ -1430,14 +1734,19 @@ class Plugin:
 
         Follows the mode: with 应用到序列 on the whole sequence is scanned and
         cached under the sequence name; with it off only the frame on screen
-        is, so the frame's own name is the cache name (see _smm_stems).
+        is, so the frame's own name is the cache name (see _smm_stems). A
+        FITSEQ target has no per-frame files: its stems follow _fitseq_stems()
+        (the sequence name with the mode on, <container>_<frame> with it off).
         """
         seq_mode = bool(self.var_mode.get())
-        label = ""
-        if kind == "sequence" and seq_mode and self.siril is not None:
+        info = None
+        if kind == "sequence" and self.siril is not None:
             info = _seq_info(self.siril)
-            if info is not None:
-                label = info.get("seqname") or ""
+        if info is not None and info.get("type") == SEQ_FITSEQ:
+            label = (info.get("seqname") or "") if seq_mode else ""
+            idx = info.get("index", -1)
+            return _fitseq_stems(label, fn, [idx] if idx >= 0 else [], seq_mode)
+        label = (info.get("seqname") or "") if (info is not None and seq_mode) else ""
         return _smm_stems(kind, label, fn, seq_mode)
 
     def _refresh_cache_state(self):
@@ -1514,6 +1823,32 @@ class Plugin:
             self._set_status("OpenCV 不可用，扫描未开始")
             self.btn_scan.configure(state="normal")
             return
+        # A FITSEQ's frames 2..N are compressed: decoding them needs astropy.
+        # Checked here, on the click, and only when Siril has a FITSEQ open.
+        try:
+            info = _seq_info(self.siril)
+            if info is not None and info.get("type") == SEQ_FITSEQ:
+                self._set_status("正在准备 FITSEQ 解码器…")
+                self.root.update_idletasks()
+                _ensure_fitseq_reader(self._set_status)
+        except CoreUnavailable as e:
+            messagebox.showerror("Meteor Scan", str(e))
+            self._set_status("FITSEQ 解码器不可用，扫描未开始")
+            self.btn_scan.configure(state="normal")
+            return
+        # JPEG XL: OpenCV 5.0's build has no JXL codec; Pillow decodes it once its
+        # opener plugin is installed. Checked only when the target is a .jxl file.
+        try:
+            _is_seq, _fn = peek_target(self.siril)
+            if _fn and _fn.lower().endswith(".jxl"):
+                self._set_status("正在准备 JPEG XL 解码器…")
+                self.root.update_idletasks()
+                _ensure_jxl_reader(self._set_status)
+        except CoreUnavailable as e:
+            messagebox.showerror("Meteor Scan", str(e))
+            self._set_status("JPEG XL 解码器不可用，扫描未开始")
+            self.btn_scan.configure(state="normal")
+            return
         min_len = float(self.vars["minlen"].get())
         seq_mode = bool(self.var_mode.get())
         if seq_mode and not self._sequence_open():
@@ -1534,6 +1869,7 @@ class Plugin:
         self._results = {}
         self._files = {}
         self._scanned_seq_mode = False
+        self._scanned_fitseq = False
         self._from_cache = False
         self._cache_stale = ""
         self._pending_goto = None
@@ -1567,7 +1903,10 @@ class Plugin:
                 info = _seq_info(self.siril)
                 idx = info["index"] if info is not None else -1
                 if idx >= 0:
-                    target = Target("sequence", target.label, None, [idx])
+                    # keep seq_type / seqname: a FITSEQ frame is an HDU of the
+                    # container, not a file of its own.
+                    target = Target("sequence", target.label, None, [idx],
+                                    seq_type=target.seq_type, seqname=target.seqname)
                 else:
                     # A single image (a result image) on screen while the
                     # sequence stays loaded: treat it like any single image.
@@ -1588,15 +1927,26 @@ class Plugin:
                 self.q.put(("status",
                             f"未勾选“应用到序列”：只扫描第 {target.frames[0] + 1} 帧"))
             use_ipc = not target.ensure_paths(self.siril, self._fn_progress, self.cancel)
-            files = ({i: None for i in target.frames} if use_ipc
-                     else {f: path for f, path in zip(target.frames, target.paths)})
+            container = None if use_ipc else target.container
+            if container:
+                # FITSEQ: every frame is an HDU of one container file; the
+                # "file" of a frame is the container (see _fits_cell / _add_rows)
+                files = {i: container for i in target.frames}
+            elif use_ipc:
+                files = {i: None for i in target.frames}
+            else:
+                files = {f: path for f, path in zip(target.frames, target.paths)}
             # The .smm stem comes from the target as it is NOW, not from the
             # last refresh: the user may have loaded another sequence and
             # clicked scan without refreshing first. Same rule as
             # _cache_stems(), so a scan and a refresh agree on the file name.
             first = next((p for p in files.values() if p), None)
-            stems = _smm_stems(target.kind, target.label, first, seq_mode)
-            self.q.put(("scan_target", target.kind, target.label, files, stems, seq_mode))
+            if target.kind == "sequence" and container:
+                stems = _fitseq_stems(target.label, container, target.frames, seq_mode)
+            else:
+                stems = _smm_stems(target.kind, target.label, first, seq_mode)
+            self.q.put(("scan_target", target.kind, target.label, files, stems, seq_mode,
+                        bool(container)))
             # A result cached for this target, with every frame still the same
             # file it was scanned from, is the result: no second detection.
             cached = self._try_cache(target, files, seq_mode, stems)
@@ -1616,16 +1966,21 @@ class Plugin:
                     done += 1
                     self.q.put(("row", f, r, done))
             else:
-                paths = target.paths
-                jobs = [(i, path, min_len, p)
-                        for i, path in zip(target.frames, paths)]
+                if container:
+                    worker = scan_fitseq_one
+                    jobs = [(i, container, target.hdus[i], min_len, p)
+                            for i in target.frames]
+                else:
+                    worker = scan_one
+                    jobs = [(i, path, min_len, p)
+                            for i, path in zip(target.frames, target.paths)]
                 # chunks keep the order tidy and let "停止" bite within a few
                 # frames instead of after the whole 600-frame queue
                 with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
                     for start in range(0, len(jobs), 12):
                         if self.cancel.is_set():
                             break
-                        for i, r in ex.map(scan_one, jobs[start:start + 12]):
+                        for i, r in ex.map(worker, jobs[start:start + 12]):
                             if self.cancel.is_set():
                                 break
                             results[i] = r
@@ -1656,6 +2011,27 @@ class Plugin:
         first = next((f for f in files.values() if f), None)
         directory = (os.path.dirname(os.path.abspath(first)) if first
                      else self._cache_dir(target.kind))
+        if target.container:
+            # Frames of a FITSEQ share one file: its size and mtime stand for
+            # every frame, so the per-frame signatures write_smm() would store
+            # are the same pair 36 000 times (megabytes of JSON). The cache
+            # binds to the container once instead (signature {0: [size, mtime]},
+            # see _fitseq_signature_ok).
+            path = find_smm(directory, stems)
+            if path is None:
+                return None
+            doc, why = read_smm(path)
+            if doc is None:
+                self._cache_stale = f"缓存 {os.path.basename(path)} 不可用（{why}）"
+                return None
+            ok, why = _fitseq_signature_ok(doc, target.container, files)
+            if not ok:
+                self._cache_stale = f"缓存 {os.path.basename(path)} 已过期（{why}）"
+                return None
+            if seq_mode and not (doc.get("meta") or {}).get("seq_mode"):
+                self._cache_stale = f"缓存 {os.path.basename(path)} 未经序列过滤"
+                return None
+            return path, doc
         path = find_smm(directory, stems)
         if path is None:
             return None
@@ -1693,7 +2069,10 @@ class Plugin:
             if j in nrs or not (0 <= j < n_total):
                 continue
             try:
-                if target.paths:
+                if target.container:
+                    nrs[j] = M.prepare_fitseq_frame(target.container,
+                                                    target.hdus[j], p)["nr"]
+                elif target.paths:
                     nrs[j] = M.prepare_frame(target.paths[j], p)["nr"]
                 elif self.siril is not None:
                     arr = self.siril.get_seq_frame_pixeldata(target.frames[j], preview=False)
@@ -1753,10 +2132,11 @@ class Plugin:
                 elif kind == "target":
                     self._on_target(msg[1], msg[2], msg[3] if len(msg) > 3 else None)
                 elif kind == "scan_target":
-                    _, tkind, label, files, stems, smode = msg
+                    tkind, label, files, stems, smode = msg[1:6]
                     self._target_kind, self._target_label = tkind, label
                     self._files = files
                     self._scanned_seq_mode = bool(smode)
+                    self._scanned_fitseq = bool(msg[6]) if len(msg) > 6 else False
                     first = next((p for p in files.values() if p), None)
                     self._target_dir = (os.path.dirname(first) if first
                                         else self._cache_dir(tkind, self._last_fn))
@@ -1828,7 +2208,13 @@ class Plugin:
             f = fr.get("file")
             if i not in self._files and f:
                 i = by_file.get(os.path.normcase(os.path.abspath(f)), i)
-            results[i] = dict(path=f, candidates=cands)
+            ent = dict(path=f, candidates=cands)
+            if fr.get("name"):
+                ent["name"] = fr["name"]
+            if self._scanned_fitseq:
+                ent["kind"] = "fitseq"
+                ent["frame"] = i
+            results[i] = ent
         meta = doc.get("meta") or {}
         self._rebuild(results)
         self._from_cache = True
@@ -1943,6 +2329,8 @@ class Plugin:
         full sequence again does not mean scanning it again. A mode-off scan
         only saw the frame on screen, so its .smm is named after that frame
         file - the same name that frame gets when opened as a single image.
+        A FITSEQ frame has no file: its single-frame cache is named
+        <container>_<frame> (see _fitseq_stems).
         """
         try:
             p = self.params()
@@ -1950,8 +2338,8 @@ class Plugin:
             p = None
         # Same stem the lookup in _try_cache() / _refresh_cache_state() uses,
         # so what is written here is what the next scan finds. Empty for a
-        # pixel-mode frame of a sequence (FITSEQ / SER) in mode-off: there is
-        # no per-frame file to name a single-frame cache after.
+        # pixel-mode frame of a sequence (SER) in mode-off: there is no
+        # per-frame file to name a single-frame cache after.
         stem = self._cache_stems_now[0] if self._cache_stems_now else ""
         path = smm_path(self._target_dir, stem)
         if not path:
@@ -1963,9 +2351,13 @@ class Plugin:
                     landscape_shift_px=float(self.vars["shift"].get()))
         if p is None:
             return None
+        names = None
+        if self._scanned_fitseq:
+            names = {i: r["name"] for i, r in self._results.items() if r.get("name")}
         try:
             write_smm(path, self._target_kind, self._target_label,
-                      self._target_dir, self._files, frame_cands, p, meta)
+                      self._target_dir, self._files, frame_cands, p, meta,
+                      fitseq=self._scanned_fitseq, names=names)
         except Exception as e:              # noqa: BLE001 - the sequence is done regardless
             self._set_status(f"结果缓存写入失败：{e}")
             return None
@@ -2004,28 +2396,52 @@ class Plugin:
         hits = len({row[0] for row in self.rows})
         n_kept = sum(1 for k in self.keep.values() if k)
         n_rm = sum(1 for row in self.rows if row[1].get("seq"))
-        msg = f"完成：{hits} 帧有候选" if hits else "完成：没有候选"
+        n_fail = len(self.failed)
+        n_read = max(len(self._results) - n_fail, 0)
+        if n_fail and not n_read:
+            # Nothing was read: "没有候选" would read as a clean zero result.
+            detail = self.failed[0]
+            if len(detail) > 110:
+                detail = detail[:107] + "…"
+            msg = (f"读取失败：{detail}" if n_fail == 1
+                   else f"读取失败：{n_fail} 帧都读不出来（{detail} 等）")
+        elif hits:
+            msg = f"完成：{hits} 帧有候选"
+            if n_fail:
+                msg += f"；另有 {n_fail} 帧读取失败"
+        elif n_fail:
+            msg = f"已读取 {n_read} 帧，没有候选；另有 {n_fail} 帧读取失败"
+        else:
+            msg = "完成：没有候选"
         if self.var_mode.get() and n_rm:
             msg += f"；序列过滤剔除 {n_rm} 条，保留 {n_kept} 条（可勾回）"
-        if self.failed:
-            msg += f"；{len(self.failed)} 帧读取失败"
         if self.warned:
-            msg += f"；{len(self.warned)} 帧是 8 位位图（噪声模型失配，仅供参考）"
+            # both the 8-bit bitmap (JPEG/PNG) warning and the 8-bit FITS one
+            msg += f"；{len(self.warned)} 帧是 8 位（噪声模型失配，仅供参考）"
         if self._cache_stale:
             # the reason scrolled past during the scan; it is why this took minutes
             msg += f"；{self._cache_stale}，已重新检测"
         self._set_status(msg)
         return msg
 
+    def _cell_name(self, i, r, header=None):
+        """The 文件 column text (and error prefix) of one row."""
+        if r.get("name"):
+            return r["name"]
+        path = r.get("path")
+        if r.get("kind") == "fitseq":
+            return _fits_cell(r.get("frame", i), path, header)
+        return os.path.basename(path) if path else f"frame {i}"
+
     def _add_rows(self, i, r):
         if r.get("warn"):
-            self.warned.append(os.path.basename(r.get("path") or "?"))
+            self.warned.append(self._cell_name(i, r, r.get("header")))
         if r.get("error"):
-            self.failed.append(f"{os.path.basename(r.get('path') or '?')}: {r['error']}")
+            self.failed.append(f"{self._cell_name(i, r)}: {r['error']}")
             return
         if not r["candidates"]:
             return
-        name = os.path.basename(r["path"]) if r.get("path") else f"frame {i}"
+        name = self._cell_name(i, r, r.get("header"))
         # Siril's frame list numbers frames from 1 (COLUMN_INDEX = index + 1),
         # so the column says the same number the user sees in Siril.
         where = str(i + 1) if self._target_kind == "sequence" else ""
@@ -2154,7 +2570,12 @@ class Plugin:
                     params=dataclasses.asdict(p))
         rows = []
         for i, c, path in sel:
-            rows.append(dict(frame=i, file=os.path.basename(path) if path else f"frame {i}",
+            if self._scanned_fitseq:
+                r = self._results.get(i) or {}
+                fname = r.get("name") or _fits_cell(i, path, None)
+            else:
+                fname = os.path.basename(path) if path else f"frame {i}"
+            rows.append(dict(frame=i, file=fname,
                              x1=int(c["x1"]), y1=int(c["y1"]), x2=int(c["x2"]), y2=int(c["y2"]),
                              length_px=round(float(c["length_px"]), 1),
                              angle_deg=round(float(np.degrees(np.arctan2(c["y2"] - c["y1"], c["x2"] - c["x1"])) % 180), 2),
@@ -2256,6 +2677,11 @@ class Plugin:
                     return
             else:
                 path = sel[0][2]
+                if self._scanned_fitseq:
+                    messagebox.showinfo(
+                        "Meteor Scan",
+                        "这是单文件序列（FITSEQ）里的帧，没有单独的帧文件，无法单独打开叠加")
+                    return
                 if not path or not os.path.isfile(path):
                     messagebox.showwarning("Meteor Scan", "找不到该帧文件")
                     return
@@ -2330,6 +2756,13 @@ class Plugin:
             return
         i, cand, path, _ = row
         self._pending_goto = None
+        if self._scanned_fitseq and not (self._target_kind == "sequence"
+                                          and self._sequence_open()):
+            messagebox.showinfo(
+                "Meteor Scan",
+                "结果来自单文件序列（FITSEQ）的帧，Siril 里现在没有加载该序列，"
+                "无法框选；重新加载序列并切到这一帧后再点这一行")
+            return
         if self._target_kind == "sequence" and self._sequence_open():
             cur = _seq_info(self.siril)
             cur = cur["index"] if cur is not None else -1
@@ -2353,6 +2786,14 @@ class Plugin:
             return
         if path is None:
             messagebox.showinfo("Meteor Scan", "该帧没有对应文件，无法在 Siril 中打开")
+            return
+        if self._scanned_fitseq:
+            # A FITSEQ frame lives inside the container: `load` on the container
+            # would only show frame 1 and close the sequence, so never load it.
+            messagebox.showinfo(
+                "Meteor Scan",
+                "这是单文件序列（FITSEQ）里的帧，没有单独的帧文件，不能在 Siril 里单独打开；"
+                "序列还加载着时请在帧滑块或帧列表里切到这一帧")
             return
         if not os.path.isfile(path):
             messagebox.showwarning("Meteor Scan", f"文件已不在这里：\n{path}")
